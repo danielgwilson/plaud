@@ -86,6 +86,19 @@ plaud auth status
 plaud doctor
 ```
 
+Both show when the token expires. Plaud web tokens last about 300 days and can't be refreshed; the next one takes another browser login. `plaud doctor` fails once the token has expired and warns 14 days before (`--warn-days` changes that).
+
+### Headless machines
+
+A server or VM can't run the browser login, so log in on a machine that can and push the token over ssh:
+
+```bash
+plaud auth login --force
+plaud auth push my-server --remote-bin '~/.nvm/versions/node/v24.21.0/bin/plaud'
+```
+
+`auth push` sends the token on ssh's stdin into `plaud auth set --stdin` on the remote, so it never shows up in a command line or on screen, then runs `plaud doctor` there. It refuses to push a token that is expired or rejected. `--remote-bin` is needed when the remote's non-interactive ssh shell doesn't load nvm. Several machines can share one token; when it nears expiry, log in again and push to each.
+
 Fallbacks:
 
 ```bash

@@ -78,10 +78,29 @@ These are best-effort and may expand in the future:
 - `TIMEOUT` (exit `1`, `retryable: true`)
 - `VALIDATION` (exit `2`)
 - `CONFLICT` (exit `2`)
+- `AUTH_EXPIRED` (exit `2`): the token's `exp` has passed (`auth push`)
+- `REMOTE_FAILED` (exit `1`): ssh or the remote `plaud` failed (`auth push`)
+- `REMOTE_CHECK_FAILED` (exit `1`): the token was saved on the remote but `plaud doctor` failed there (`auth push`)
 - `CHECK_FAILED` (exit `1`)
 - `UNKNOWN` (exit `1`)
 
 ## Commands (JSON schemas by example)
+
+### Token expiry (`expiry`)
+
+Plaud web tokens are JWTs that last about 300 days and cannot be refreshed: a new one takes a browser login. `auth show`, `auth status`, `auth login`, `auth set`, `auth push` and `doctor` include the token's lifetime, read from its `exp` and `iat` claims with no network call:
+
+```json
+{
+  "issuedAt": "2026-05-14T20:51:16.000Z",
+  "expiresAt": "2027-03-10T20:51:16.000Z",
+  "daysLeft": 92.6,
+  "expired": false,
+  "expiresSoon": false
+}
+```
+
+Every field is `null` when the token has no readable `exp`. `expiresSoon` is true within 14 days of expiry (`doctor --warn-days` changes the window).
 
 ### `plaud auth show --json`
 
@@ -89,7 +108,7 @@ Success:
 ```json
 {
   "ok": true,
-  "data": { "hasToken": true, "source": "config", "tokenRedacted": "eyJhbG…abcd" }
+  "data": { "hasToken": true, "source": "config", "tokenRedacted": "eyJhbG…abcd", "expiry": { "expiresAt": "…", "daysLeft": 92.6 } }
 }
 ```
 
@@ -112,7 +131,8 @@ Success:
     "hasToken": true,
     "source": "config",
     "tokenRedacted": "eyJhbG…abcd",
-    "validation": { "ok": true, "me": { "status": 0, "user": { "email": "…" } } }
+    "validation": { "ok": true, "me": { "status": 0, "user": { "email": "…" } } },
+    "expiry": { "expiresAt": "…", "daysLeft": 92.6, "expired": false, "expiresSoon": false }
   }
 }
 ```
@@ -123,7 +143,11 @@ Success:
 ```json
 {
   "ok": true,
-  "data": { "tokenRedacted": "eyJhbG…abcd", "validation": { "ok": true, "me": { "user": { "email": "…" } } } }
+  "data": {
+    "tokenRedacted": "eyJhbG…abcd",
+    "validation": { "ok": true, "me": { "user": { "email": "…" } } },
+    "expiry": { "expiresAt": "…", "daysLeft": 300 }
+  }
 }
 ```
 
@@ -135,7 +159,41 @@ Notes:
 
 Success:
 ```json
-{ "ok": true, "data": { "saved": true, "tokenRedacted": "eyJhbG…abcd" } }
+{ "ok": true, "data": { "saved": true, "tokenRedacted": "eyJhbG…abcd", "expiry": { "expiresAt": "…", "daysLeft": 92.6 } } }
+```
+
+### `plaud auth push <host> --json`
+
+Copies this machine's token to another machine, for headless hosts that can't run a browser login. It runs `ssh -o BatchMode=yes <host> '<remote-bin> auth set --stdin --json'` with the token on stdin, so the token never appears in a command line, a log or the output. Then it runs `<remote-bin> doctor --json` on the remote, unless `--no-verify` is set.
+
+Options:
+- `--remote-bin <path>`: the `plaud` command on the remote. Default `plaud`. Non-interactive ssh shells often don't load nvm, so pass the full path, for example `~/.nvm/versions/node/v24.21.0/bin/plaud`.
+- `--no-verify`: skip the remote `doctor`.
+
+Before any ssh call it refuses a missing token (`AUTH_MISSING`, exit `2`), an expired one (`AUTH_EXPIRED`, exit `2`), or one the API rejects (`AUTH_INVALID`, exit `1`), so a working remote token is never replaced by a dead one. `PLAUD_SSH_BIN` overrides the `ssh` binary.
+
+Success:
+```json
+{
+  "ok": true,
+  "data": {
+    "host": "vi-vm-01",
+    "remoteBin": "~/.nvm/versions/node/v24.21.0/bin/plaud",
+    "pushed": true,
+    "tokenRedacted": "eyJhbG…abcd",
+    "expiry": { "expiresAt": "…", "daysLeft": 92.6 },
+    "remoteDoctor": { "ok": true, "checks": [{ "name": "token.valid", "ok": true }] }
+  }
+}
+```
+
+Failure (`exit 1`):
+```json
+{
+  "ok": false,
+  "error": { "code": "REMOTE_FAILED", "message": "\"plaud\" was not found on the remote. Pass its full path with --remote-bin (non-interactive ssh shells often skip nvm).", "retryable": false },
+  "meta": { "host": "vi-vm-01", "remoteBin": "plaud", "sshExitCode": 127 }
+}
 ```
 
 ### `plaud auth import-har /path/to.har --json`
@@ -164,9 +222,24 @@ Notes:
 
 ### `plaud doctor --json`
 
+Checks, in order: `token.present`, `token.expiry`, `token.valid`, `api.listRecordings`. Read them by `name`, not position.
+
+`token.expiry` fails only once the token has expired. Within the warning window (14 days, or `--warn-days <n>`) it passes and carries a `warning` string, so a scheduled job can alert before anything breaks without treating it as an outage.
+
 Success:
 ```json
-{ "ok": true, "data": { "checks": [{ "name": "token.present", "ok": true }] } }
+{
+  "ok": true,
+  "data": {
+    "checks": [
+      { "name": "token.present", "ok": true },
+      { "name": "token.expiry", "ok": true, "detail": "expires 2027-03-10 (5 days left)", "warning": "Token expires 2027-03-10 (5 days left). Run `plaud auth login --force`, then `plaud auth push <host>` for any other machine using it." },
+      { "name": "token.valid", "ok": true, "detail": null },
+      { "name": "api.listRecordings", "ok": true }
+    ],
+    "expiry": { "expiresAt": "2027-03-10T20:51:16.000Z", "daysLeft": 5, "expired": false, "expiresSoon": true }
+  }
+}
 ```
 
 Failure:
@@ -174,7 +247,10 @@ Failure:
 {
   "ok": false,
   "error": { "code": "CHECK_FAILED", "message": "One or more checks failed", "retryable": false },
-  "meta": { "checks": [{ "name": "api.listRecordings", "ok": false, "detail": "…" }] }
+  "meta": {
+    "checks": [{ "name": "token.expiry", "ok": false, "detail": "expired 2026-12-02" }, { "name": "api.listRecordings", "ok": false, "detail": "…" }],
+    "expiry": { "expiresAt": "2026-12-02T01:50:35.000Z", "expired": true }
+  }
 }
 ```
 

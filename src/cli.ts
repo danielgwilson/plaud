@@ -11,6 +11,8 @@ import { fail, makeError, ok, printJson } from "./output.js";
 import { webUrl } from "./web.js";
 import { parseSegmentAssignments, parseSpeakerMap, parseSummaryMap, planSpeakerApply, SpeakerApplyInputError } from "./speakers.js";
 import { captureTokenFromBrowser, importTokenFromHar, saveToken, validateToken } from "./auth.js";
+import { DEFAULT_EXPIRY_WARN_DAYS, describeExpiry, tokenExpiry } from "./token-info.js";
+import { describeSshFailure, parseJsonOutput, PushInputError, runSsh, validatePushTarget } from "./push.js";
 import {
   clearStore,
   findDuplicateGroups,
@@ -173,11 +175,12 @@ program
         }
         const source = env ? "env:PLAUD_AUTH_TOKEN" : "config";
         const tokenRedacted = redactToken(token);
+        const expiry = tokenExpiry(token);
         if (opts.json) {
-          printJson(ok({ hasToken: true, source, tokenRedacted }));
+          printJson(ok({ hasToken: true, source, tokenRedacted, expiry }));
         } else {
           // eslint-disable-next-line no-console
-          console.log(`${source}: ${tokenRedacted}`);
+          console.log(`${source}: ${tokenRedacted}. Token ${describeExpiry(expiry)}.`);
         }
       }),
   )
@@ -205,15 +208,16 @@ program
         const validation = await validateToken(token);
         const tokenRedacted = redactToken(token);
         const meLabel = validation.ok ? pickUserLabel(validation.me) : "";
+        const expiry = tokenExpiry(token);
 
         if (opts.json) {
-          printJson(ok({ hasToken: true, source, tokenRedacted, validation }));
+          printJson(ok({ hasToken: true, source, tokenRedacted, validation, expiry }));
         } else if (validation.ok) {
           // eslint-disable-next-line no-console
-          console.log(`Logged in${meLabel ? ` as ${meLabel}` : ""} (${source || "unknown source"})`);
+          console.log(`Logged in${meLabel ? ` as ${meLabel}` : ""} (${source || "unknown source"}), token ${describeExpiry(expiry)}`);
         } else {
           // eslint-disable-next-line no-console
-          console.log(`Token present but invalid: ${validation.reason}`);
+          console.log(`Token present but invalid: ${validation.reason}. Token ${describeExpiry(expiry)}.`);
         }
 
         if (!validation.ok) process.exitCode = 1;
@@ -263,16 +267,17 @@ program
 
 	        if (!validation.ok) process.exitCode = 1;
 
+	        const expiry = tokenExpiry(saved);
 	        if (opts.json) {
-	          printJson(ok({ tokenRedacted: redactToken(saved), validation }));
+	          printJson(ok({ tokenRedacted: redactToken(saved), validation, expiry }));
 	          return;
 	        }
 
 	        // Keep stdout quiet; print user guidance to stderr.
 	        // eslint-disable-next-line no-console
-	        console.error(`Saved Plaud token (${redactToken(saved)}) to ~/.config/plaud/config.json (mode 0600).`);
+	        console.error(`Saved Plaud token ${redactToken(saved)} to ~/.config/plaud/config.json (mode 0600). It ${describeExpiry(expiry)}.`);
 	        // eslint-disable-next-line no-console
-	        console.error("Next: `plaud auth status` or `plaud doctor`.");
+	        console.error("Next: `plaud doctor`, or `plaud auth push <host>` to copy it to another machine.");
         } catch (err: any) {
           process.exitCode = 1;
           if (opts.json) {
@@ -320,14 +325,87 @@ program
         }
 
 	        const saved = await saveToken(token);
+	        const expiry = tokenExpiry(saved);
 	        if (opts.json) {
-	          printJson(ok({ saved: true, tokenRedacted: redactToken(saved) }));
+	          printJson(ok({ saved: true, tokenRedacted: redactToken(saved), expiry }));
 	        } else {
 	          // eslint-disable-next-line no-console
-	          console.error(`Saved token: ${redactToken(saved)}`);
+	          console.error(`Saved token: ${redactToken(saved)}. It ${describeExpiry(expiry)}.`);
 	        }
 	      }),
 	  )
+  .addCommand(
+    new Command("push")
+      .description("Copy this machine's token to another machine over ssh (into its `plaud auth set --stdin`)")
+      .argument("<host>", "ssh host alias or user@host")
+      .option("--remote-bin <path>", "plaud command on the remote (full path if nvm isn't on the ssh PATH)", "plaud")
+      .option("--no-verify", "Skip running `plaud doctor` on the remote afterwards")
+      .option("--json", "Print JSON")
+      .action(async (host: string, opts: { remoteBin: string; verify: boolean; json?: boolean }) => {
+        const failWith = (code: string, message: string, exitCode: number, meta?: Record<string, unknown>) => {
+          process.exitCode = exitCode;
+          if (opts.json) printJson(fail(makeError(null, { code, message }), meta));
+          else {
+            // eslint-disable-next-line no-console
+            console.error(message);
+          }
+        };
+
+        try {
+          validatePushTarget(host, opts.remoteBin);
+        } catch (err: any) {
+          if (err instanceof PushInputError) return failWith("VALIDATION", err.message, 2);
+          throw err;
+        }
+
+        const token = await resolveAuthToken();
+        if (!token) return failWith("AUTH_MISSING", "No local token to push. Run `plaud auth login` first.", 2);
+        const expiry = tokenExpiry(token);
+        if (expiry.expired) {
+          return failWith("AUTH_EXPIRED", `Local token ${describeExpiry(expiry)}. Run \`plaud auth login --force\` first.`, 2, { expiry });
+        }
+        // Don't replace a working remote token with one the API already rejects.
+        const validation = await validateToken(token);
+        if (!validation.ok) {
+          return failWith("AUTH_INVALID", `Local token is not accepted (${validation.reason}). Run \`plaud auth login --force\` first.`, 1, {
+            expiry,
+          });
+        }
+
+        const setResult = await runSsh({ host, command: `${opts.remoteBin} auth set --stdin --json`, input: `${token}\n` });
+        const setJson = parseJsonOutput(setResult.stdout);
+        if (setResult.code !== 0 || !setJson?.ok) {
+          const message = setJson?.error?.message
+            ? `Remote refused the token: ${setJson.error.message}`
+            : describeSshFailure(setResult, opts.remoteBin);
+          return failWith("REMOTE_FAILED", message, 1, { host, remoteBin: opts.remoteBin, sshExitCode: setResult.code });
+        }
+
+        let remoteDoctor: { ok: boolean; checks: unknown[] } | null = null;
+        if (opts.verify) {
+          const doctorResult = await runSsh({ host, command: `${opts.remoteBin} doctor --json` });
+          const doctorJson = parseJsonOutput(doctorResult.stdout);
+          const checks = doctorJson?.data?.checks ?? doctorJson?.meta?.checks ?? [];
+          remoteDoctor = { ok: !!doctorJson?.ok, checks: Array.isArray(checks) ? checks : [] };
+          if (!remoteDoctor.ok) {
+            return failWith("REMOTE_CHECK_FAILED", `Token saved on ${host}, but \`plaud doctor\` there failed.`, 1, {
+              host,
+              remoteBin: opts.remoteBin,
+              remoteDoctor,
+            });
+          }
+        }
+
+        const data = { host, remoteBin: opts.remoteBin, pushed: true, tokenRedacted: redactToken(token), expiry, remoteDoctor };
+        if (opts.json) printJson(ok(data));
+        else {
+          // eslint-disable-next-line no-console
+          console.error(
+            `Pushed token ${redactToken(token)} to ${host}${remoteDoctor ? ", and plaud doctor passes there" : ""}. It ${describeExpiry(expiry)}.`,
+          );
+        }
+      }),
+  )
   .addCommand(
     new Command("import-har")
       .description("Extract a bearer token from a Plaud HAR file and store it")
@@ -2286,9 +2364,10 @@ program
 program
   .command("doctor")
   .description("Run basic checks for auth and API access")
+  .option("--warn-days <n>", "Warn when the token expires within this many days", (v) => Number(v), DEFAULT_EXPIRY_WARN_DAYS)
   .option("--json", "Print JSON")
-  .action(async (opts: { json?: boolean }) => {
-    const checks: Array<{ name: string; ok: boolean; detail?: string | null }> = [];
+  .action(async (opts: { json?: boolean; warnDays: number }) => {
+    const checks: Array<{ name: string; ok: boolean; detail?: string | null; warning?: string }> = [];
     const token = await resolveAuthToken();
     checks.push({ name: "token.present", ok: !!token });
 
@@ -2299,6 +2378,20 @@ program
       process.exitCode = 2;
       return;
     }
+
+    // Web tokens can't refresh, so expiry is the one failure worth seeing coming.
+    // Expired fails the check; close to expiry passes with a warning.
+    const warnDays = Number.isFinite(opts.warnDays) && opts.warnDays >= 0 ? opts.warnDays : DEFAULT_EXPIRY_WARN_DAYS;
+    const expiry = tokenExpiry(token, { warnDays });
+    const expiryCheck: { name: string; ok: boolean; detail: string; warning?: string } = {
+      name: "token.expiry",
+      ok: expiry.expired !== true,
+      detail: describeExpiry(expiry),
+    };
+    if (expiry.expiresSoon) {
+      expiryCheck.warning = `Token ${describeExpiry(expiry)}. Run \`plaud auth login --force\`, then \`plaud auth push <host>\` for any other machine using it.`;
+    }
+    checks.push(expiryCheck);
 
     const validation = await validateToken(token);
     checks.push({ name: "token.valid", ok: validation.ok, detail: validation.ok ? null : validation.reason });
@@ -2313,10 +2406,18 @@ program
 
     const allOk = checks.every((c) => c.ok);
     const out = allOk
-      ? ok({ checks })
-      : fail(makeError(null, { code: "CHECK_FAILED", message: "One or more checks failed" }), { checks });
+      ? ok({ checks, expiry })
+      : fail(makeError(null, { code: "CHECK_FAILED", message: "One or more checks failed" }), { checks, expiry });
+    const human = allOk
+      ? expiry.expiresSoon
+        ? `OK, but the token ${describeExpiry(expiry)}. Run \`plaud auth login --force\`.`
+        : `OK. Token ${describeExpiry(expiry)}.`
+      : `Some checks failed: ${checks
+          .filter((c) => !c.ok)
+          .map((c) => `${c.name}${c.detail ? ` (${c.detail})` : ""}`)
+          .join(", ")}`;
     // eslint-disable-next-line no-console
-    console.log(opts.json ? JSON.stringify(out, null, 2) : allOk ? "OK" : "Some checks failed");
+    console.log(opts.json ? JSON.stringify(out, null, 2) : human);
     if (!allOk) process.exitCode = 1;
   });
 

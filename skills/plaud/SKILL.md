@@ -109,9 +109,11 @@ If `plaud doctor --json` indicates missing auth:
 
 - Best UX (interactive): `plaud auth login` (opens a browser, captures token, closes when done)
 - Headless/remote:
-  - Copy `~/.config/plaud/config.json` from a trusted machine, or
+  - From a machine with a working login: `plaud auth push <ssh-host> --remote-bin <remote plaud path>` (token goes over ssh stdin, then `plaud doctor` runs on the remote), or
   - `plaud auth set --stdin` (paste token via stdin), or
   - `PLAUD_AUTH_TOKEN=... plaud doctor --json` (ephemeral; avoid saving)
+
+Tokens last about 300 days and can't be refreshed. Before asking someone to log in again, check `expiry` in `plaud auth show --json` on every machine: another machine may still hold a valid token that `auth push` can copy. `plaud doctor --json` fails the `token.expiry` check once expired and adds a `warning` to it 14 days before; scheduled jobs should surface that warning.
 - HAR import exists (`plaud auth import-har ...`) but is a last resort (HARs often contain sensitive data).
 
 ## Hard constraints (security)
