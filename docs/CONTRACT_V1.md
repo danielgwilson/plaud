@@ -78,10 +78,31 @@ These are best-effort and may expand in the future:
 - `TIMEOUT` (exit `1`, `retryable: true`)
 - `VALIDATION` (exit `2`)
 - `CONFLICT` (exit `2`)
+- `AUTH_EXPIRED` (exit `2`): the token's `exp` has passed (`auth push`)
+- `REMOTE_NEWER` (exit `2`): the remote's token lasts longer than this one; nothing was pushed (`auth push`, override with `--force`)
+- `REMOTE_FAILED` (exit `1`): ssh or the remote `plaud` failed (`auth push`; `retryable: true` when ssh couldn't connect)
+- `REMOTE_TIMEOUT` (exit `1`, `retryable: true`): ssh didn't answer in time (`auth push`; the message says whether the token may have been saved)
+- `REMOTE_CHECK_FAILED` (exit `1`): the token was saved on the remote but `plaud doctor` there failed, or still uses a different token (`auth push`)
 - `CHECK_FAILED` (exit `1`)
 - `UNKNOWN` (exit `1`)
 
 ## Commands (JSON schemas by example)
+
+### Token expiry (`expiry`)
+
+Plaud web tokens are JWTs that last about 300 days and cannot be refreshed: a new one takes a browser login. `auth show`, `auth status`, `auth login`, `auth set`, `auth push` and `doctor` include the token's lifetime, read from its `exp` and `iat` claims with no network call:
+
+```json
+{
+  "issuedAt": "2026-05-14T20:51:16.000Z",
+  "expiresAt": "2027-03-10T20:51:16.000Z",
+  "daysLeft": 92.6,
+  "expired": false,
+  "expiresSoon": false
+}
+```
+
+Every field is `null` when the token has no readable numeric `exp`. `daysLeft` is rounded down to one decimal. `expiresSoon` is true within 14 days of expiry, compared on exact time (`doctor --warn-days` changes the window; `0` never warns).
 
 ### `plaud auth show --json`
 
@@ -89,7 +110,7 @@ Success:
 ```json
 {
   "ok": true,
-  "data": { "hasToken": true, "source": "config", "tokenRedacted": "eyJhbG…abcd" }
+  "data": { "hasToken": true, "source": "config", "tokenRedacted": "eyJhbG…abcd", "expiry": { "expiresAt": "…", "daysLeft": 92.6 } }
 }
 ```
 
@@ -112,7 +133,8 @@ Success:
     "hasToken": true,
     "source": "config",
     "tokenRedacted": "eyJhbG…abcd",
-    "validation": { "ok": true, "me": { "status": 0, "user": { "email": "…" } } }
+    "validation": { "ok": true, "me": { "status": 0, "user": { "email": "…" } } },
+    "expiry": { "expiresAt": "…", "daysLeft": 92.6, "expired": false, "expiresSoon": false }
   }
 }
 ```
@@ -123,7 +145,11 @@ Success:
 ```json
 {
   "ok": true,
-  "data": { "tokenRedacted": "eyJhbG…abcd", "validation": { "ok": true, "me": { "user": { "email": "…" } } } }
+  "data": {
+    "tokenRedacted": "eyJhbG…abcd",
+    "validation": { "ok": true, "me": { "user": { "email": "…" } } },
+    "expiry": { "expiresAt": "…", "daysLeft": 300 }
+  }
 }
 ```
 
@@ -135,7 +161,55 @@ Notes:
 
 Success:
 ```json
-{ "ok": true, "data": { "saved": true, "tokenRedacted": "eyJhbG…abcd" } }
+{ "ok": true, "data": { "saved": true, "tokenRedacted": "eyJhbG…abcd", "expiry": { "expiresAt": "…", "daysLeft": 92.6 } } }
+```
+
+### `plaud auth push <host> --json`
+
+Copies this machine's token to another machine, for headless hosts that can't run a browser login. Three ssh calls, each `ssh -T -o BatchMode=yes -o ConnectTimeout=15 -- <host> '<command>'`:
+
+1. `<remote-bin> auth show --json`: what the remote has now.
+2. `<remote-bin> auth set --stdin --json`, with the token on ssh's stdin.
+3. `<remote-bin> doctor --json`, unless `--no-verify`.
+
+The token is never in a command line, ssh's environment (`PLAUD_AUTH_TOKEN` is removed before ssh starts), a terminal (`-T`), or the output.
+
+Options:
+- `--remote-bin <path>`: the `plaud` command on the remote. Default `plaud`. When it is a path, its folder is put first on the remote `PATH`, because the CLI runs on `#!/usr/bin/env node` and nvm keeps `node` beside `plaud`. Non-interactive ssh shells usually don't load nvm, so on an nvm host pass the full path, for example `~/.nvm/versions/node/v24.21.0/bin/plaud`. Only path characters are accepted, with an optional leading `~/`.
+- `--force`: replace a remote token that expires later than this one.
+- `--no-verify`: skip the remote `doctor`.
+
+Refusals, all before anything is written:
+- No local token (`AUTH_MISSING`, exit `2`), an expired one (`AUTH_EXPIRED`, exit `2`), or one Plaud rejects (`AUTH_INVALID`, exit `1`). A network error or 5xx while checking returns that error code with `retryable: true`, not `AUTH_INVALID`.
+- The remote's token lasts longer than this one (`REMOTE_NEWER`, exit `2`), unless `--force`. Remote versions before 0.1.22 don't report expiry, so this check is skipped for them.
+
+After saving, `remoteDoctor.sameToken` compares the remote doctor's `expiry.expiresAt` with this token's. `false` fails with `REMOTE_CHECK_FAILED` (something like `PLAUD_AUTH_TOKEN` on the remote overrides its config). `null` means the remote version can't tell.
+
+Each ssh call times out after 60 s (`PLAUD_SSH_TIMEOUT_MS`). `PLAUD_SSH_BIN` overrides the `ssh` binary.
+
+Success:
+```json
+{
+  "ok": true,
+  "data": {
+    "host": "vi-vm-01",
+    "remoteBin": "~/.nvm/versions/node/v24.21.0/bin/plaud",
+    "pushed": true,
+    "tokenRedacted": "eyJhbG…abcd",
+    "expiry": { "expiresAt": "2027-03-10T20:51:16.000Z", "daysLeft": 92.6 },
+    "remoteBefore": { "hasToken": true, "source": "config", "expiresAt": "2026-12-02T01:50:35.000Z" },
+    "remoteDoctor": { "ok": true, "checks": [{ "name": "token.valid", "ok": true }], "expiresAt": "2027-03-10T20:51:16.000Z", "sameToken": true }
+  }
+}
+```
+
+Failure (`exit 1`):
+```json
+{
+  "ok": false,
+  "error": { "code": "REMOTE_FAILED", "message": "\"plaud\" was not found on the remote. Pass its full path with --remote-bin (non-interactive ssh shells often skip nvm). Nothing was pushed.", "retryable": false },
+  "meta": { "host": "vi-vm-01", "remoteBin": "plaud", "sshExitCode": 127, "timedOut": false, "stderr": "sh: 1: plaud: not found" }
+}
 ```
 
 ### `plaud auth import-har /path/to.har --json`
@@ -164,9 +238,24 @@ Notes:
 
 ### `plaud doctor --json`
 
+Checks, in order: `token.present`, `token.expiry`, `token.valid`, `api.listRecordings`. Read them by `name`, not position.
+
+`token.expiry` fails only once the token has expired. Within the warning window (14 days, or `--warn-days <n>`) it passes and carries a `warning` string, so a scheduled job can alert before anything breaks without treating it as an outage.
+
 Success:
 ```json
-{ "ok": true, "data": { "checks": [{ "name": "token.present", "ok": true }] } }
+{
+  "ok": true,
+  "data": {
+    "checks": [
+      { "name": "token.present", "ok": true },
+      { "name": "token.expiry", "ok": true, "detail": "expires 2027-03-10 (5 days left)", "warning": "Token expires 2027-03-10 (5 days left). Run `plaud auth login --force`, then `plaud auth push <host>` for any other machine using it." },
+      { "name": "token.valid", "ok": true, "detail": null },
+      { "name": "api.listRecordings", "ok": true }
+    ],
+    "expiry": { "expiresAt": "2027-03-10T20:51:16.000Z", "daysLeft": 5, "expired": false, "expiresSoon": true }
+  }
+}
 ```
 
 Failure:
@@ -174,7 +263,10 @@ Failure:
 {
   "ok": false,
   "error": { "code": "CHECK_FAILED", "message": "One or more checks failed", "retryable": false },
-  "meta": { "checks": [{ "name": "api.listRecordings", "ok": false, "detail": "…" }] }
+  "meta": {
+    "checks": [{ "name": "token.expiry", "ok": false, "detail": "expired 2026-12-02" }, { "name": "api.listRecordings", "ok": false, "detail": "…" }],
+    "expiry": { "expiresAt": "2026-12-02T01:50:35.000Z", "expired": true }
+  }
 }
 ```
 
