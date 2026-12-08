@@ -6,13 +6,13 @@ import { Command } from "commander";
 import { clearConfig, readConfig, redactToken } from "./config.js";
 import { exportRecordings } from "./export.js";
 import { downloadRecording } from "./download.js";
-import { resolveAuthToken } from "./plaud-api.js";
+import { getMe, resolveAuthToken } from "./plaud-api.js";
 import { fail, makeError, ok, printJson } from "./output.js";
 import { webUrl } from "./web.js";
 import { parseSegmentAssignments, parseSpeakerMap, parseSummaryMap, planSpeakerApply, SpeakerApplyInputError } from "./speakers.js";
 import { captureTokenFromBrowser, importTokenFromHar, saveToken, validateToken } from "./auth.js";
 import { DEFAULT_EXPIRY_WARN_DAYS, describeExpiry, tokenExpiry } from "./token-info.js";
-import { describeSshFailure, parseJsonOutput, PushInputError, runSsh, validatePushTarget } from "./push.js";
+import { describeSshFailure, parseJsonOutput, PushInputError, remoteCommand, runSsh, type SshResult, validatePushTarget } from "./push.js";
 import {
   clearStore,
   findDuplicateGroups,
@@ -238,9 +238,10 @@ program
           if (existing && !opts.force) {
             const existingValidation = await validateToken(existing);
             if (existingValidation.ok) {
-              const msg = "Already logged in (existing token is valid). Use --force to recapture.";
+              const existingExpiry = tokenExpiry(existing);
+              const msg = `Already logged in (existing token is valid and ${describeExpiry(existingExpiry)}). Use --force to recapture.`;
               if (opts.json) {
-                printJson(ok({ alreadyLoggedIn: true, message: msg, tokenRedacted: redactToken(existing) }));
+                printJson(ok({ alreadyLoggedIn: true, message: msg, tokenRedacted: redactToken(existing), expiry: existingExpiry }));
               } else {
                 // eslint-disable-next-line no-console
                 console.log(msg);
@@ -338,18 +339,20 @@ program
     new Command("push")
       .description("Copy this machine's token to another machine over ssh (into its `plaud auth set --stdin`)")
       .argument("<host>", "ssh host alias or user@host")
-      .option("--remote-bin <path>", "plaud command on the remote (full path if nvm isn't on the ssh PATH)", "plaud")
+      .option("--remote-bin <path>", "plaud on the remote; a path puts its folder (and nvm's node) on PATH", "plaud")
+      .option("--force", "Replace a remote token that expires later than this one", false)
       .option("--no-verify", "Skip running `plaud doctor` on the remote afterwards")
       .option("--json", "Print JSON")
-      .action(async (host: string, opts: { remoteBin: string; verify: boolean; json?: boolean }) => {
-        const failWith = (code: string, message: string, exitCode: number, meta?: Record<string, unknown>) => {
+      .action(async (host: string, opts: { remoteBin: string; force?: boolean; verify: boolean; json?: boolean }) => {
+        const failWith = (code: string, message: string, exitCode: number, meta?: Record<string, unknown>, retryable = false) => {
           process.exitCode = exitCode;
-          if (opts.json) printJson(fail(makeError(null, { code, message }), meta));
+          if (opts.json) printJson(fail({ ...makeError(null, { code, message }), retryable }, meta));
           else {
             // eslint-disable-next-line no-console
             console.error(message);
           }
         };
+        const sshMeta = (r: SshResult) => ({ sshExitCode: r.code, timedOut: r.timedOut, stderr: r.stderr.split("\n").filter(Boolean).pop() || null });
 
         try {
           validatePushTarget(host, opts.remoteBin);
@@ -357,6 +360,7 @@ program
           if (err instanceof PushInputError) return failWith("VALIDATION", err.message, 2);
           throw err;
         }
+        const meta = { host, remoteBin: opts.remoteBin };
 
         const token = await resolveAuthToken();
         if (!token) return failWith("AUTH_MISSING", "No local token to push. Run `plaud auth login` first.", 2);
@@ -364,45 +368,98 @@ program
         if (expiry.expired) {
           return failWith("AUTH_EXPIRED", `Local token ${describeExpiry(expiry)}. Run \`plaud auth login --force\` first.`, 2, { expiry });
         }
-        // Don't replace a working remote token with one the API already rejects.
-        const validation = await validateToken(token);
-        if (!validation.ok) {
-          return failWith("AUTH_INVALID", `Local token is not accepted (${validation.reason}). Run \`plaud auth login --force\` first.`, 1, {
-            expiry,
-          });
+        // Don't replace a working remote token with one the API rejects. A network error or 5xx
+        // says nothing about the token, so it stops the push without sending anyone to log in.
+        try {
+          await getMe({ token });
+        } catch (err: any) {
+          const e = makeError(err);
+          if (e.code === "AUTH_INVALID") {
+            return failWith("AUTH_INVALID", `Plaud rejects the local token (${e.message}). Run \`plaud auth login --force\` first.`, 1, { expiry });
+          }
+          return failWith(e.code, `Couldn't check the local token with Plaud (${e.message}). Nothing was pushed; try again.`, 1, { expiry }, true);
         }
 
-        const setResult = await runSsh({ host, command: `${opts.remoteBin} auth set --stdin --json`, input: `${token}\n` });
+        // What does the remote have now? Refuse to swap a longer-lived token for this one.
+        const before = await runSsh({ host, command: remoteCommand(opts.remoteBin, "auth show --json") });
+        const beforeJson = parseJsonOutput(before.stdout);
+        if (!beforeJson) {
+          return failWith(before.timedOut ? "REMOTE_TIMEOUT" : "REMOTE_FAILED", `${describeSshFailure(before, opts.remoteBin)}. Nothing was pushed.`, 1, {
+            ...meta,
+            ...sshMeta(before),
+          }, before.timedOut || before.code === 255);
+        }
+        const remoteBefore = {
+          hasToken: !!beforeJson?.data?.hasToken,
+          source: (beforeJson?.data?.source as string) ?? null,
+          expiresAt: (beforeJson?.data?.expiry?.expiresAt as string) ?? null,
+        };
+        if (remoteBefore.expiresAt && expiry.expiresAt && Date.parse(remoteBefore.expiresAt) > Date.parse(expiry.expiresAt) && !opts.force) {
+          return failWith(
+            "REMOTE_NEWER",
+            `${host} has a token that lasts longer (until ${remoteBefore.expiresAt.slice(0, 10)}) than this one (${expiry.expiresAt.slice(0, 10)}). Nothing was pushed. Pass --force to replace it anyway.`,
+            2,
+            { ...meta, expiry, remoteBefore },
+          );
+        }
+
+        const setResult = await runSsh({ host, command: remoteCommand(opts.remoteBin, "auth set --stdin --json"), input: `${token}\n` });
         const setJson = parseJsonOutput(setResult.stdout);
         if (setResult.code !== 0 || !setJson?.ok) {
+          if (setResult.timedOut) {
+            return failWith("REMOTE_TIMEOUT", `ssh timed out while saving; whether ${host} has the new token is unknown. Run \`plaud auth push\` again.`, 1, {
+              ...meta,
+              ...sshMeta(setResult),
+            }, true);
+          }
           const message = setJson?.error?.message
-            ? `Remote refused the token: ${setJson.error.message}`
+            ? `${host} refused the token: ${setJson.error.message}`
             : describeSshFailure(setResult, opts.remoteBin);
-          return failWith("REMOTE_FAILED", message, 1, { host, remoteBin: opts.remoteBin, sshExitCode: setResult.code });
+          return failWith("REMOTE_FAILED", message, 1, { ...meta, ...sshMeta(setResult) });
         }
 
-        let remoteDoctor: { ok: boolean; checks: unknown[] } | null = null;
+        let remoteDoctor: { ok: boolean; checks: unknown[]; expiresAt: string | null; sameToken: boolean | null } | null = null;
         if (opts.verify) {
-          const doctorResult = await runSsh({ host, command: `${opts.remoteBin} doctor --json` });
+          const doctorResult = await runSsh({ host, command: remoteCommand(opts.remoteBin, "doctor --json") });
           const doctorJson = parseJsonOutput(doctorResult.stdout);
           const checks = doctorJson?.data?.checks ?? doctorJson?.meta?.checks ?? [];
-          remoteDoctor = { ok: !!doctorJson?.ok, checks: Array.isArray(checks) ? checks : [] };
+          // Older remote versions don't report expiry; then we can't tell which token doctor used.
+          const remoteExpiresAt = (doctorJson?.data?.expiry?.expiresAt ?? doctorJson?.meta?.expiry?.expiresAt ?? null) as string | null;
+          remoteDoctor = {
+            ok: !!doctorJson?.ok,
+            checks: Array.isArray(checks) ? checks : [],
+            expiresAt: remoteExpiresAt,
+            sameToken: remoteExpiresAt && expiry.expiresAt ? remoteExpiresAt === expiry.expiresAt : null,
+          };
+          if (!doctorJson) {
+            return failWith("REMOTE_CHECK_FAILED", `Token saved on ${host}, but running \`plaud doctor\` there failed: ${describeSshFailure(doctorResult, opts.remoteBin)}.`, 1, {
+              ...meta,
+              ...sshMeta(doctorResult),
+            }, doctorResult.timedOut || doctorResult.code === 255);
+          }
+          if (remoteDoctor.sameToken === false) {
+            return failWith(
+              "REMOTE_CHECK_FAILED",
+              `Token saved on ${host}, but plaud there still uses another token (expires ${String(remoteExpiresAt).slice(0, 10)}). Is PLAUD_AUTH_TOKEN set there?`,
+              1,
+              { ...meta, remoteDoctor },
+            );
+          }
           if (!remoteDoctor.ok) {
-            return failWith("REMOTE_CHECK_FAILED", `Token saved on ${host}, but \`plaud doctor\` there failed.`, 1, {
-              host,
-              remoteBin: opts.remoteBin,
-              remoteDoctor,
-            });
+            return failWith("REMOTE_CHECK_FAILED", `Token saved on ${host}, but \`plaud doctor\` there failed.`, 1, { ...meta, remoteDoctor });
           }
         }
 
-        const data = { host, remoteBin: opts.remoteBin, pushed: true, tokenRedacted: redactToken(token), expiry, remoteDoctor };
+        const data = { ...meta, pushed: true, tokenRedacted: redactToken(token), expiry, remoteBefore, remoteDoctor };
         if (opts.json) printJson(ok(data));
         else {
+          const confirm = !remoteDoctor
+            ? ""
+            : remoteDoctor.sameToken
+              ? ", and plaud doctor there passes with it"
+              : ", and plaud doctor there passes (its version can't confirm which token it used)";
           // eslint-disable-next-line no-console
-          console.error(
-            `Pushed token ${redactToken(token)} to ${host}${remoteDoctor ? ", and plaud doctor passes there" : ""}. It ${describeExpiry(expiry)}.`,
-          );
+          console.error(`Pushed token ${redactToken(token)} to ${host}${confirm}. It ${describeExpiry(expiry)}.`);
         }
       }),
   )
@@ -2364,9 +2421,16 @@ program
 program
   .command("doctor")
   .description("Run basic checks for auth and API access")
-  .option("--warn-days <n>", "Warn when the token expires within this many days", (v) => Number(v), DEFAULT_EXPIRY_WARN_DAYS)
+  .option("--warn-days <n>", "Warn when the token expires within this many days (0 = never warn)", (v) => Number(v), DEFAULT_EXPIRY_WARN_DAYS)
   .option("--json", "Print JSON")
   .action(async (opts: { json?: boolean; warnDays: number }) => {
+    if (!Number.isFinite(opts.warnDays) || opts.warnDays < 0) {
+      const out = fail(makeError(null, { code: "VALIDATION", message: "--warn-days must be a number of days, 0 or more." }));
+      // eslint-disable-next-line no-console
+      console.log(opts.json ? JSON.stringify(out, null, 2) : out.error.message);
+      process.exitCode = 2;
+      return;
+    }
     const checks: Array<{ name: string; ok: boolean; detail?: string | null; warning?: string }> = [];
     const token = await resolveAuthToken();
     checks.push({ name: "token.present", ok: !!token });
@@ -2381,8 +2445,7 @@ program
 
     // Web tokens can't refresh, so expiry is the one failure worth seeing coming.
     // Expired fails the check; close to expiry passes with a warning.
-    const warnDays = Number.isFinite(opts.warnDays) && opts.warnDays >= 0 ? opts.warnDays : DEFAULT_EXPIRY_WARN_DAYS;
-    const expiry = tokenExpiry(token, { warnDays });
+    const expiry = tokenExpiry(token, { warnDays: opts.warnDays });
     const expiryCheck: { name: string; ok: boolean; detail: string; warning?: string } = {
       name: "token.expiry",
       ok: expiry.expired !== true,

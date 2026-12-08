@@ -79,8 +79,10 @@ These are best-effort and may expand in the future:
 - `VALIDATION` (exit `2`)
 - `CONFLICT` (exit `2`)
 - `AUTH_EXPIRED` (exit `2`): the token's `exp` has passed (`auth push`)
-- `REMOTE_FAILED` (exit `1`): ssh or the remote `plaud` failed (`auth push`)
-- `REMOTE_CHECK_FAILED` (exit `1`): the token was saved on the remote but `plaud doctor` failed there (`auth push`)
+- `REMOTE_NEWER` (exit `2`): the remote's token lasts longer than this one; nothing was pushed (`auth push`, override with `--force`)
+- `REMOTE_FAILED` (exit `1`): ssh or the remote `plaud` failed (`auth push`; `retryable: true` when ssh couldn't connect)
+- `REMOTE_TIMEOUT` (exit `1`, `retryable: true`): ssh didn't answer in time (`auth push`; the message says whether the token may have been saved)
+- `REMOTE_CHECK_FAILED` (exit `1`): the token was saved on the remote but `plaud doctor` there failed, or still uses a different token (`auth push`)
 - `CHECK_FAILED` (exit `1`)
 - `UNKNOWN` (exit `1`)
 
@@ -100,7 +102,7 @@ Plaud web tokens are JWTs that last about 300 days and cannot be refreshed: a ne
 }
 ```
 
-Every field is `null` when the token has no readable `exp`. `expiresSoon` is true within 14 days of expiry (`doctor --warn-days` changes the window).
+Every field is `null` when the token has no readable numeric `exp`. `daysLeft` is rounded down to one decimal. `expiresSoon` is true within 14 days of expiry, compared on exact time (`doctor --warn-days` changes the window; `0` never warns).
 
 ### `plaud auth show --json`
 
@@ -164,13 +166,26 @@ Success:
 
 ### `plaud auth push <host> --json`
 
-Copies this machine's token to another machine, for headless hosts that can't run a browser login. It runs `ssh -o BatchMode=yes <host> '<remote-bin> auth set --stdin --json'` with the token on stdin, so the token never appears in a command line, a log or the output. Then it runs `<remote-bin> doctor --json` on the remote, unless `--no-verify` is set.
+Copies this machine's token to another machine, for headless hosts that can't run a browser login. Three ssh calls, each `ssh -T -o BatchMode=yes -o ConnectTimeout=15 -- <host> '<command>'`:
+
+1. `<remote-bin> auth show --json`: what the remote has now.
+2. `<remote-bin> auth set --stdin --json`, with the token on ssh's stdin.
+3. `<remote-bin> doctor --json`, unless `--no-verify`.
+
+The token is never in a command line, ssh's environment (`PLAUD_AUTH_TOKEN` is removed before ssh starts), a terminal (`-T`), or the output.
 
 Options:
-- `--remote-bin <path>`: the `plaud` command on the remote. Default `plaud`. Non-interactive ssh shells often don't load nvm, so pass the full path, for example `~/.nvm/versions/node/v24.21.0/bin/plaud`.
+- `--remote-bin <path>`: the `plaud` command on the remote. Default `plaud`. When it is a path, its folder is put first on the remote `PATH`, because the CLI runs on `#!/usr/bin/env node` and nvm keeps `node` beside `plaud`. Non-interactive ssh shells usually don't load nvm, so on an nvm host pass the full path, for example `~/.nvm/versions/node/v24.21.0/bin/plaud`. Only path characters are accepted, with an optional leading `~/`.
+- `--force`: replace a remote token that expires later than this one.
 - `--no-verify`: skip the remote `doctor`.
 
-Before any ssh call it refuses a missing token (`AUTH_MISSING`, exit `2`), an expired one (`AUTH_EXPIRED`, exit `2`), or one the API rejects (`AUTH_INVALID`, exit `1`), so a working remote token is never replaced by a dead one. `PLAUD_SSH_BIN` overrides the `ssh` binary.
+Refusals, all before anything is written:
+- No local token (`AUTH_MISSING`, exit `2`), an expired one (`AUTH_EXPIRED`, exit `2`), or one Plaud rejects (`AUTH_INVALID`, exit `1`). A network error or 5xx while checking returns that error code with `retryable: true`, not `AUTH_INVALID`.
+- The remote's token lasts longer than this one (`REMOTE_NEWER`, exit `2`), unless `--force`. Remote versions before 0.1.22 don't report expiry, so this check is skipped for them.
+
+After saving, `remoteDoctor.sameToken` compares the remote doctor's `expiry.expiresAt` with this token's. `false` fails with `REMOTE_CHECK_FAILED` (something like `PLAUD_AUTH_TOKEN` on the remote overrides its config). `null` means the remote version can't tell.
+
+Each ssh call times out after 60 s (`PLAUD_SSH_TIMEOUT_MS`). `PLAUD_SSH_BIN` overrides the `ssh` binary.
 
 Success:
 ```json
@@ -181,8 +196,9 @@ Success:
     "remoteBin": "~/.nvm/versions/node/v24.21.0/bin/plaud",
     "pushed": true,
     "tokenRedacted": "eyJhbG…abcd",
-    "expiry": { "expiresAt": "…", "daysLeft": 92.6 },
-    "remoteDoctor": { "ok": true, "checks": [{ "name": "token.valid", "ok": true }] }
+    "expiry": { "expiresAt": "2027-03-10T20:51:16.000Z", "daysLeft": 92.6 },
+    "remoteBefore": { "hasToken": true, "source": "config", "expiresAt": "2026-12-02T01:50:35.000Z" },
+    "remoteDoctor": { "ok": true, "checks": [{ "name": "token.valid", "ok": true }], "expiresAt": "2027-03-10T20:51:16.000Z", "sameToken": true }
   }
 }
 ```
@@ -191,8 +207,8 @@ Failure (`exit 1`):
 ```json
 {
   "ok": false,
-  "error": { "code": "REMOTE_FAILED", "message": "\"plaud\" was not found on the remote. Pass its full path with --remote-bin (non-interactive ssh shells often skip nvm).", "retryable": false },
-  "meta": { "host": "vi-vm-01", "remoteBin": "plaud", "sshExitCode": 127 }
+  "error": { "code": "REMOTE_FAILED", "message": "\"plaud\" was not found on the remote. Pass its full path with --remote-bin (non-interactive ssh shells often skip nvm). Nothing was pushed.", "retryable": false },
+  "meta": { "host": "vi-vm-01", "remoteBin": "plaud", "sshExitCode": 127, "timedOut": false, "stderr": "sh: 1: plaud: not found" }
 }
 ```
 

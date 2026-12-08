@@ -30,10 +30,14 @@ function readPayload(token: string): Record<string, unknown> | null {
   }
 }
 
+const DAY_MS = 86_400_000;
+
+// JWT times are numbers of seconds. Anything else (a string, a boolean, a date past year 275760)
+// is treated as unreadable rather than coerced, so a bad claim can't crash or fake an expiry.
 function isoFromSeconds(value: unknown): string | null {
-  const n = Number(value);
-  if (!Number.isFinite(n) || n <= 0) return null;
-  return new Date(n * 1000).toISOString();
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  const date = new Date(value * 1000);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }
 
 export function tokenExpiry(
@@ -46,13 +50,14 @@ export function tokenExpiry(
     return { issuedAt: isoFromSeconds(payload?.iat), expiresAt: null, daysLeft: null, expired: null, expiresSoon: null };
   }
   const msLeft = Date.parse(expiresAt) - now;
-  const daysLeft = Math.round((msLeft / 86_400_000) * 10) / 10;
   return {
     issuedAt: isoFromSeconds(payload?.iat),
     expiresAt,
-    daysLeft,
+    // Rounded down, so "1 day left" never shows with 23 hours to go.
+    daysLeft: Math.floor((msLeft / DAY_MS) * 10) / 10,
     expired: msLeft <= 0,
-    expiresSoon: msLeft > 0 && daysLeft <= warnDays,
+    // Compared on exact time: warnDays 0 never warns, and 14.04 days left isn't "within 14".
+    expiresSoon: msLeft > 0 && msLeft <= warnDays * DAY_MS,
   };
 }
 
@@ -61,5 +66,6 @@ export function describeExpiry(expiry: TokenExpiry): string {
   const day = expiry.expiresAt.slice(0, 10);
   if (expiry.expired) return `expired ${day}`;
   const days = Math.floor(expiry.daysLeft ?? 0);
+  if (days < 1) return `expires ${day} (less than a day left)`;
   return `expires ${day} (${days} day${days === 1 ? "" : "s"} left)`;
 }
