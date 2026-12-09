@@ -30,6 +30,8 @@ export async function readConfig(): Promise<PlaudConfig> {
   }
 }
 
+const IN_PLACE_FALLBACK_CODES = new Set(["EACCES", "EPERM", "EBUSY", "EXDEV"]);
+
 export async function writeConfig(config: PlaudConfig): Promise<void> {
   const configPath = getConfigPath();
   await fs.mkdir(path.dirname(configPath), { recursive: true });
@@ -44,9 +46,12 @@ export async function writeConfig(config: PlaudConfig): Promise<void> {
     await fs.chmod(tmp, 0o600);
     await fs.rename(tmp, configPath);
     return;
-  } catch {
+  } catch (err: any) {
     // Never leave a partial copy of the token behind.
     await fs.unlink(tmp).catch(() => {});
+    // Only a folder we can't write to or a file that can't be renamed over gets the in-place
+    // write. Anything else (a full disk) would truncate the working config and lose the session.
+    if (!IN_PLACE_FALLBACK_CODES.has(err?.code)) throw err;
   }
   await fs.writeFile(configPath, json, { mode: 0o600 });
   try {

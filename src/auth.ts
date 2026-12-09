@@ -155,8 +155,8 @@ export async function importTokenFromHar(harPath: string): Promise<string> {
   }
 
   // The web app signs data calls with the 24-hour workspace token and its renewal call with the
-  // refresh token. Prefer the most recent workspace token, then an older-style token, then the
-  // refresh token (which `login --har` renews into a full session).
+  // refresh token. Prefer the refresh token (it renews into a full session, and a HAR older than a
+  // day has no working workspace token), then the most recent workspace token, then an older-style token.
   let workspaceToken = "";
   let otherToken = "";
   let refreshToken = "";
@@ -175,7 +175,7 @@ export async function importTokenFromHar(harPath: string): Promise<string> {
     else otherToken ||= token;
   }
 
-  const best = workspaceToken || otherToken || refreshToken;
+  const best = refreshToken || workspaceToken || otherToken;
   if (best) return best;
   throw new Error("No bearer token found in HAR");
 }

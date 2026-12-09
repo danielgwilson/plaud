@@ -210,8 +210,8 @@ async function runAuthStatus(opts: { json?: boolean; offline?: boolean }): Promi
   const cred = opts.offline || source !== "config" ? before : (await currentCredential()).cred ?? before;
   const renewable = !!cred.refreshToken;
   const expiry = credentialExpiry(cred);
-  const accessExpiresAt = renewable ? tokenExpiry(token).expiresAt : expiry.expiresAt;
-  const tokenRedacted = redactToken(token);
+  let accessExpiresAt = renewable ? tokenExpiry(token).expiresAt : expiry.expiresAt;
+  let tokenRedacted = redactToken(token);
   const lifetime = describeCredential(cred, expiry);
 
   if (opts.offline) {
@@ -224,6 +224,14 @@ async function runAuthStatus(opts: { json?: boolean; offline?: boolean }): Promi
   }
 
   const validation = await validateToken(token, { renewOn401: true });
+  if (source === "config") {
+    // A 401 during the check may have renewed the token; report what is saved now.
+    const after = (await currentCredential()).cred;
+    if (after && after.authToken !== cred.authToken) {
+      tokenRedacted = redactToken(after.authToken);
+      accessExpiresAt = after.refreshToken ? tokenExpiry(after.authToken).expiresAt : credentialExpiry(after).expiresAt;
+    }
+  }
   if (opts.json) {
     printJson(ok({ hasToken: true, source, tokenRedacted, renewable, expiry, accessExpiresAt, validation }));
   } else if (validation.ok) {
@@ -307,7 +315,7 @@ authCmd
           return failAuth(opts.json, "VALIDATION", err?.message || String(err), 2);
         }
         if (isRefreshToken(cred.authToken)) {
-          // Only the renewal call was captured: turn its refresh token into a session.
+          // The HAR caught a renewal call: turn its refresh token into a session.
           try {
             cred = await credentialFromInput(cred.authToken);
           } catch (err: any) {
@@ -467,13 +475,24 @@ authCmd
     }
     try {
       const next = await renewSavedSession();
-      const cred: SavedCredential = next;
+      const cred: SavedCredential = { authToken: next.authToken, refreshToken: next.refreshToken, workspaceId: next.workspaceId };
       const expiry = credentialExpiry(cred);
       const accessExpiresAt = tokenExpiry(next.authToken).expiresAt;
-      if (opts.json) printJson(ok({ renewed: true, tokenRedacted: redactToken(next.authToken), accessExpiresAt, expiry }));
+      if (next.saved === "failed") {
+        return failAuth(opts.json, "UNKNOWN", `Plaud renewed the session, but the config couldn't be saved (${next.saveError}).`, 1, { saved: next.saved });
+      }
+      if (next.saved === "superseded") {
+        return failAuth(opts.json, "CONFLICT", "The saved sign-in changed while renewing (a login or logout ran at the same time); nothing was written. Run `plaud auth status`.", 2, { saved: next.saved }, true);
+      }
+      if (opts.json) printJson(ok({ renewed: true, saved: next.saved, tokenRedacted: redactToken(next.authToken), accessExpiresAt, expiry }));
       else {
+        const lasts = `lasts until ${String(accessExpiresAt).slice(0, 16).replace("T", " ")} UTC`;
         // eslint-disable-next-line no-console
-        console.error(`Renewed: the current token lasts until ${String(accessExpiresAt).slice(0, 16).replace("T", " ")} UTC, and the session ${describeCredential(cred, expiry)}.`);
+        console.error(
+          next.saved === "unchanged"
+            ? `Nothing to renew yet: the current token still ${lasts} (Plaud hands back the same one until then). The session ${describeCredential(cred, expiry)}.`
+            : `Renewed: the current token ${lasts}, and the session ${describeCredential(cred, expiry)}.`,
+        );
       }
     } catch (err: any) {
       const e = makeError(err);
@@ -538,8 +557,9 @@ authCmd.addCommand(
     .action(async (harPath: string, opts: { json?: boolean }) => {
       deprecated("import-har", "plaud auth login --har <path>");
       try {
-        const token = await importTokenFromHar(harPath);
-        await saveToken(token);
+        const found = await importTokenFromHar(harPath);
+        // A refresh token is renewed into a session rather than saved as the access token.
+        const token = isRefreshToken(found) ? (await saveCredential(await credentialFromInput(found))).authToken : await saveToken(found);
         if (opts.json) printJson(ok({ imported: true, tokenRedacted: redactToken(token) }));
         else {
           // eslint-disable-next-line no-console

@@ -168,12 +168,13 @@ Already signed in with a working token and no `--force`: `{ "ok": true, "data": 
 
 Options:
 - `--with-token`: read a token from stdin instead of opening a browser. A refresh token (from `auth token --refresh-token`) is renewed once right away and saved as a renewable session. A plain token is checked with Plaud first (`/user/me`); `--no-verify` skips that.
-- `--har <path>`: take a bearer token from a HAR export, preferring the 24-hour workspace token; a HAR holding only the refresh token is renewed into a session.
+- `--har <path>`: take a bearer token from a HAR export. A refresh token (from the app's renewal call) is preferred and renewed into a session; otherwise the 24-hour workspace token is saved as is.
 - `--force`: open the browser even when already signed in.
 
 Refusals, all before anything is written:
 - A saved token that Plaud still accepts and that ends later than the new one (`EXISTING_TOKEN_LONGER`, exit `2`; `meta.currentExpiry`, `meta.newExpiry`, `meta.checked`). If Plaud can't confirm the saved one, it is kept too, with `retryable: true` and `meta.checked: false`. Run `plaud auth logout` first to replace it.
-- A captured token (browser or HAR) that Plaud rejects (`AUTH_INVALID`, exit `1`). If Plaud can't be reached to check one from the browser, it is saved and `validation.ok` is `false`.
+- A captured token (browser or HAR) that Plaud rejects (`AUTH_INVALID`, exit `1`). If Plaud can't be reached to check it, it is saved and `validation.ok` is `false`.
+- The config couldn't be written (`UNKNOWN`, exit `1`).
 - Not a JWT (`VALIDATION`, exit `2`), rejected by Plaud (`AUTH_INVALID`, exit `1`), Plaud unreachable while checking (that error code, `retryable: true`, exit `1`).
 - Browser sign-in failed or timed out (`LOGIN_FAILED`, exit `1`).
 
@@ -194,8 +195,10 @@ Exit `2` with nothing on stdout and the reason on stderr: `AUTH_MISSING` when no
 
 Success:
 ```json
-{ "ok": true, "data": { "renewed": true, "tokenRedacted": "eyJhbG…abcd", "accessExpiresAt": "2026-12-10T20:35:03.000Z", "expiry": { "expiresAt": "2027-01-08T20:35:03.000Z" } } }
+{ "ok": true, "data": { "renewed": true, "saved": "written", "tokenRedacted": "eyJhbG…abcd", "accessExpiresAt": "2026-12-10T20:35:03.000Z", "expiry": { "expiresAt": "2027-01-08T20:35:03.000Z" } } }
 ```
+
+`saved` is `written`, or `unchanged` when Plaud handed back the same token (it does until the current one runs out). Plaud renewed but the config couldn't be written: `UNKNOWN`, exit `1`, `meta.saved: "failed"`. A login or logout ran at the same moment, so nothing was written over it: `CONFLICT`, exit `2`, `retryable: true`.
 
 `NO_REFRESH_TOKEN` (exit `2`) for a fixed token, `AUTH_INVALID` (exit `1`) when Plaud refuses (the session has probably ended).
 

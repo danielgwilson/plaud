@@ -52,6 +52,12 @@ export function isRefreshToken(token: string): boolean {
 }
 
 // Workspace tokens and their refresh tokens carry the workspace id as `wid`.
+// The `sub` claim: which person the token belongs to.
+export function subjectOf(token: string): string | null {
+  const sub = readPayload(token)?.sub;
+  return typeof sub === "string" && sub ? sub : null;
+}
+
 export function workspaceIdOf(token: string): string | null {
   const wid = readPayload(token)?.wid;
   return typeof wid === "string" && wid ? wid : null;

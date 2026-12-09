@@ -1,5 +1,5 @@
 import { readConfig, writeConfig } from "./config.js";
-import { tokenExpiry, tokenKind, workspaceIdOf } from "./token-info.js";
+import { subjectOf, tokenExpiry, tokenKind, workspaceIdOf } from "./token-info.js";
 
 const BASE_URL = "https://api.plaud.ai";
 const BROWSER_USER_AGENT =
@@ -71,8 +71,14 @@ async function tokenAfterRejection(token: string): Promise<string | null> {
   const saved = cleanToken(config.authToken);
   const sessionWid = config.workspaceId || workspaceIdOf(config.refreshToken);
   if (saved !== token) {
-    // Another command may have renewed in the meantime: use the saved token if it is this session's.
-    const sameSession = tokenKind(token) === "WT" && !!sessionWid && workspaceIdOf(token) === sessionWid;
+    // Another command may have renewed in the meantime: use the saved token if it is the same
+    // person's token for the same workspace.
+    const sameSession =
+      tokenKind(token) === "WT" &&
+      !!sessionWid &&
+      workspaceIdOf(token) === sessionWid &&
+      !!subjectOf(token) &&
+      subjectOf(token) === subjectOf(saved);
     return sameSession && !tokenExpiry(saved).expired ? saved : null;
   }
   if (tokenExpiry(config.refreshToken).expired) return null;
@@ -87,23 +93,46 @@ async function tokenAfterRejection(token: string): Promise<string | null> {
   }
 }
 
+export type RenewResult = {
+  authToken: string;
+  refreshToken: string;
+  workspaceId: string;
+  // written: saved. unchanged: Plaud handed back the same tokens. superseded: a login or logout
+  // happened meanwhile, so nothing was written over it. failed: couldn't write the config.
+  saved: "written" | "unchanged" | "superseded" | "failed";
+  saveError?: string;
+};
+
+// One renewal at a time per process: concurrent calls that all got a 401 share it.
+let renewInFlight: Promise<RenewResult> | null = null;
+
 // Ask Plaud for a 24-hour token with the saved refresh token, and save it if it changed.
 // Returns the new tokens even when saving fails, so the command can still use them.
-export async function renewSavedSession(): Promise<{ authToken: string; refreshToken: string; workspaceId: string }> {
+export function renewSavedSession(): Promise<RenewResult> {
+  renewInFlight ??= renewOnce().finally(() => {
+    renewInFlight = null;
+  });
+  return renewInFlight;
+}
+
+async function renewOnce(): Promise<RenewResult> {
   const config = await readConfig();
   if (!config?.refreshToken) throw new Error("The saved sign-in can't renew (no refresh token). Run `plaud auth login`.");
   const used = config.refreshToken;
   const next = await refreshWorkspaceToken({ refreshToken: used, workspaceId: config.workspaceId });
-  if (next.authToken === cleanToken(config.authToken ?? "") && next.refreshToken === used) return next;
+  if (next.authToken === cleanToken(config.authToken ?? "") && next.refreshToken === used) return { ...next, saved: "unchanged" };
   try {
     // Re-read: a login or logout may have happened while this waited on the network.
     // Only write over the session this renewal started from.
     const latest = await readConfig();
-    if (latest?.refreshToken === used) await writeConfig({ ...latest, ...next });
+    if (latest?.refreshToken !== used) return { ...next, saved: "superseded" };
+    await writeConfig({ ...latest, ...next });
+    return { ...next, saved: "written" };
   } catch (err: any) {
-    warnOnce(`renewed the session but couldn't save it (${err?.message || err}); this command still uses the new token.`);
+    const saveError = String(err?.message || err);
+    warnOnce(`renewed the session but couldn't save it (${saveError}); this command still uses the new token.`);
+    return { ...next, saved: "failed", saveError };
   }
-  return next;
 }
 
 // POST /user-app/auth/workspace/refresh/<workspaceId> with the refresh token as the bearer.
