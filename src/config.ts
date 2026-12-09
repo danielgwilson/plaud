@@ -36,14 +36,23 @@ export async function writeConfig(config: PlaudConfig): Promise<void> {
   const json = JSON.stringify(config, null, 2);
   // Write a private temp file and rename it over the config, so a reader (or a second
   // command renewing the token at the same moment) never sees a half-written file.
+  // Where that can't work (a folder we can't create files in, a single-file bind mount that
+  // can't be renamed over), write the file in place as before.
   const tmp = `${configPath}.${process.pid}.${Date.now()}.tmp`;
-  await fs.writeFile(tmp, json, { mode: 0o600 });
   try {
+    await fs.writeFile(tmp, json, { mode: 0o600 });
     await fs.chmod(tmp, 0o600);
     await fs.rename(tmp, configPath);
-  } catch (err) {
+    return;
+  } catch {
+    // Never leave a partial copy of the token behind.
     await fs.unlink(tmp).catch(() => {});
-    throw err;
+  }
+  await fs.writeFile(configPath, json, { mode: 0o600 });
+  try {
+    await fs.chmod(configPath, 0o600);
+  } catch {
+    // ignore
   }
 }
 

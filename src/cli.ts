@@ -14,12 +14,13 @@ import {
   captureSessionFromBrowser,
   credentialFromInput,
   importTokenFromHar,
+  sanitizeMe,
   saveCredential,
   saveToken,
   shouldKeepSavedCredential,
   validateToken,
 } from "./auth.js";
-import { credentialExpiry, describeCredential, describeExpiry, tokenExpiry, type SavedCredential } from "./token-info.js";
+import { credentialExpiry, describeCredential, describeExpiry, isRefreshToken, tokenExpiry, type SavedCredential } from "./token-info.js";
 import { describeSshFailure, parseJsonOutput, PushInputError, remoteCommand, runSsh, type SshResult, validatePushTarget } from "./push.js";
 import {
   clearStore,
@@ -222,7 +223,7 @@ async function runAuthStatus(opts: { json?: boolean; offline?: boolean }): Promi
     return;
   }
 
-  const validation = await validateToken(token);
+  const validation = await validateToken(token, { renewOn401: true });
   if (opts.json) {
     printJson(ok({ hasToken: true, source, tokenRedacted, renewable, expiry, accessExpiresAt, validation }));
   } else if (validation.ok) {
@@ -231,7 +232,7 @@ async function runAuthStatus(opts: { json?: boolean; offline?: boolean }): Promi
     console.log(`Signed in${who ? ` as ${who}` : ""} (${source}). ${renewable ? "Session" : "Token"} ${lifetime}.`);
   } else {
     // eslint-disable-next-line no-console
-    console.log(`Saved token rejected: ${validation.reason}. It ${lifetime}. Run \`plaud auth login\`.`);
+    console.log(`${source === "config" ? "Saved token" : "Token from PLAUD_AUTH_TOKEN"} rejected: ${validation.reason}. It ${lifetime}. Run \`plaud auth login\`.`);
   }
   if (!validation.ok) process.exitCode = 1;
 }
@@ -292,7 +293,7 @@ authCmd
         via = cred.refreshToken ? "refresh-token" : "token";
         if (!cred.refreshToken && opts.verify) {
           try {
-            await getMe({ token: cred.authToken });
+            await getMe({ token: cred.authToken, renewOn401: false });
           } catch (err: any) {
             const e = makeError(err);
             if (e.code === "AUTH_INVALID") return failAuth(opts.json, "AUTH_INVALID", `Plaud rejects that token (${e.message}). Nothing was saved.`, 1);
@@ -305,11 +306,21 @@ authCmd
         } catch (err: any) {
           return failAuth(opts.json, "VALIDATION", err?.message || String(err), 2);
         }
+        if (isRefreshToken(cred.authToken)) {
+          // Only the renewal call was captured: turn its refresh token into a session.
+          try {
+            cred = await credentialFromInput(cred.authToken);
+          } catch (err: any) {
+            const e = makeError(err);
+            if (e.code === "AUTH_INVALID") return failAuth(opts.json, "AUTH_INVALID", `Plaud wouldn't renew with the refresh token in that HAR (${e.message}). Nothing was saved.`, 1);
+            return failAuth(opts.json, e.code, `Couldn't reach Plaud to use the refresh token in that HAR (${e.message}). Nothing was saved; try again.`, 1, undefined, true);
+          }
+        }
         via = "har";
       } else {
         const existing = await resolveAuthToken();
         if (existing && !opts.force) {
-          const existingValidation = await validateToken(existing);
+          const existingValidation = await validateToken(existing, { renewOn401: true });
           if (existingValidation.ok) {
             const { cred: saved } = await currentCredential();
             const expiry = saved ? credentialExpiry(saved) : tokenExpiry(existing);
@@ -346,23 +357,40 @@ authCmd
         return failAuth(
           opts.json,
           "EXISTING_TOKEN_LONGER",
-          `Kept the saved token: it ${describeExpiry(keep.currentExpiry)}, longer than this one (${describeExpiry(keep.newExpiry)})${keep.checked ? "" : ", and Plaud couldn't be reached to check it"}. To replace it anyway, run \`plaud auth logout\` first.`,
+          `Kept the saved token: it ${describeExpiry(keep.currentExpiry)}, longer than this one (${describeExpiry(keep.newExpiry)})${keep.checked ? "" : ". Plaud couldn't confirm the saved one still works, so it was kept to be safe; try again later"}. To replace it anyway, run \`plaud auth logout\` first.`,
           2,
-          { currentExpiry: keep.currentExpiry, newExpiry: keep.newExpiry },
+          { currentExpiry: keep.currentExpiry, newExpiry: keep.newExpiry, checked: keep.checked },
+          !keep.checked,
         );
       }
 
-      const saved = await saveCredential(cred);
+      // Check a captured token before saving it. --with-token was already checked (or the user said
+      // --no-verify); a refresh token was checked by renewing it.
+      let validation: Awaited<ReturnType<typeof validateToken>> | null = null;
+      if (via !== "token" && via !== "refresh-token") {
+        try {
+          validation = { ok: true, me: sanitizeMe(await getMe({ token: cred.authToken, renewOn401: false })) };
+        } catch (err: any) {
+          const e = makeError(err);
+          if (e.code === "AUTH_INVALID") return failAuth(opts.json, "AUTH_INVALID", `Plaud rejects the captured token (${e.message}). Nothing was saved.`, 1);
+          // Couldn't check (network): the token came straight from a sign-in, so save it and say so.
+          validation = { ok: false, reason: e.message };
+        }
+      }
+
+      let saved: SavedCredential;
+      try {
+        saved = await saveCredential(cred);
+      } catch (err: any) {
+        return failAuth(opts.json, "UNKNOWN", `Couldn't save the token (${err?.message || err}).`, 1);
+      }
       const expiry = credentialExpiry(saved);
-      // --with-token was already checked (or the user said --no-verify); a refresh token was checked by renewing it.
-      const validation = via === "token" || via === "refresh-token" ? null : await validateToken(saved.authToken);
-      if (validation && !validation.ok) process.exitCode = 1;
       if (opts.json) {
         printJson(ok({ saved: true, via, renewable: !!saved.refreshToken, tokenRedacted: redactToken(saved.authToken), expiry, validation }));
         return;
       }
       // eslint-disable-next-line no-console
-      console.error(`${describeSaved(saved, via)}${validation && !validation.ok ? ` But Plaud rejects it: ${validation.reason}.` : ""}`);
+      console.error(`${describeSaved(saved, via)}${validation && !validation.ok ? ` Plaud couldn't be reached to check it (${validation.reason}).` : ""}`);
       if (saved.refreshToken) {
         // eslint-disable-next-line no-console
         console.error(`Another machine can use it too: \`${COPY_HINT}\`.`);
@@ -408,11 +436,20 @@ authCmd
           2,
         );
       }
+      const refreshExpiry = tokenExpiry(cfg.refreshToken);
+      if (refreshExpiry.expired) {
+        return failAuth(false, "AUTH_EXPIRED", `The saved session ended ${String(refreshExpiry.expiresAt).slice(0, 10)}. Run \`plaud auth login\`.`, 2);
+      }
       process.stdout.write(`${cfg.refreshToken}\n`);
       return;
     }
     const token = await resolveAuthToken();
     if (!token) return failAuth(false, "AUTH_MISSING", "Not signed in. Run `plaud auth login`.", 2);
+    // Never hand a pipe a token that has already run out (a renewal that failed leaves the old one).
+    const tokenExp = tokenExpiry(token);
+    if (tokenExp.expired) {
+      return failAuth(false, "AUTH_EXPIRED", `The current token ran out ${String(tokenExp.expiresAt).slice(0, 16).replace("T", " ")} UTC and couldn't be renewed. Run \`plaud auth status\`.`, 2);
+    }
     process.stdout.write(`${token}\n`);
   });
 
@@ -443,7 +480,7 @@ authCmd
       if (e.code === "AUTH_INVALID") {
         return failAuth(opts.json, "AUTH_INVALID", `Plaud refused to renew the session (${e.message}); it has probably ended. Run \`plaud auth login\`.`, 1);
       }
-      return failAuth(opts.json, e.code, `Couldn't reach Plaud to renew (${e.message}). Try again.`, 1, undefined, true);
+      return failAuth(opts.json, e.code, `Couldn't renew the session (${e.message}). Try again.`, 1, undefined, true);
     }
   });
 
@@ -2562,7 +2599,7 @@ program
     if (opts.raw) {
       me = await getMe({ token });
     } else {
-      const validation = await validateToken(token);
+      const validation = await validateToken(token, { renewOn401: true });
       if (!validation.ok) {
         const out = fail(makeError(null, { code: "AUTH_INVALID", message: validation.reason || "Token invalid" }));
         // eslint-disable-next-line no-console
@@ -2627,7 +2664,7 @@ program
     }
     checks.push(expiryCheck);
 
-    const validation = await validateToken(token);
+    const validation = await validateToken(token, { renewOn401: true });
     checks.push({ name: "token.valid", ok: validation.ok, detail: validation.ok ? null : validation.reason });
 
     try {

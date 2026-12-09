@@ -79,31 +79,45 @@ async function withTemp<T>(fn: (dir: string) => Promise<T>): Promise<T> {
   }
 }
 
-type FetchCall = { path: string; method: string; authTyp: string | null; authScheme: string | null };
+type FetchCall = { path: string; method: string; authTyp: string | null; authTag: string | null; authScheme: string | null };
 
-// Runs the built CLI with fetch replaced: the refresh endpoint hands back FAKE_NEW_WT (and
-// FAKE_NEW_WRT if set), FAKE_REFRESH_REJECT=1 makes it refuse, FAKE_REJECT_TYP=<typ> makes the
-// data API reject tokens of that type. Every call is logged without its token.
+// Runs the built CLI with fetch replaced by a fake that behaves like the live service:
+// - The refresh endpoint hands back the workspace token it last issued while that is still valid,
+//   and only then a new one (FAKE_NEW_WT). FAKE_SERVER_WT seeds what it last issued.
+//   FAKE_REFRESH_STATUS=<n> makes it refuse with that status (-420 = session over).
+//   FAKE_LOGOUT_DURING_REFRESH=1 deletes the config while the refresh is in flight.
+// - The data API rejects expired tokens, tokens of type FAKE_REJECT_TYP, and tokens whose `tag`
+//   claim is FAKE_REJECT_TAG.
+// Every call is logged without its token.
 async function cli(home: string, args: string[], { env = {}, input }: { env?: Record<string, string>; input?: string } = {}) {
   const preload = path.join(home, "fake-fetch.mjs");
   const log = path.join(home, "fetch.log");
+  const state = path.join(home, "server-wt");
   await fs.mkdir(home, { recursive: true });
+  if (env.FAKE_SERVER_WT) await fs.writeFile(state, env.FAKE_SERVER_WT);
   await fs.writeFile(
     preload,
     [
       'import fs from "node:fs";',
-      "const typOf = (t) => { try { return JSON.parse(Buffer.from(t.split('.')[0], 'base64url').toString()).typ ?? null; } catch { return null; } };",
+      'import path from "node:path";',
+      "const part = (t, i) => { try { return JSON.parse(Buffer.from(t.split('.')[i], 'base64url').toString()); } catch { return null; } };",
+      "const live = (t) => { const p = part(t, 1); return !!p && typeof p.exp === 'number' && p.exp * 1000 > Date.now(); };",
       "const res = (status, json) => ({ ok: status < 400, status, statusText: String(status), json: async () => json });",
       "globalThis.fetch = async (url, init = {}) => {",
       "  const u = new URL(String(url));",
       "  const raw = String(init.headers?.authorization ?? '');",
       "  const token = raw.replace(/^bearer\\s+/i, '');",
-      "  fs.appendFileSync(process.env.FAKE_FETCH_LOG, JSON.stringify({ path: u.pathname, method: init.method ?? 'GET', authTyp: typOf(token), authScheme: raw.split(' ')[0] || null }) + '\\n');",
+      "  fs.appendFileSync(process.env.FAKE_FETCH_LOG, JSON.stringify({ path: u.pathname, method: init.method ?? 'GET', authTyp: part(token, 0)?.typ ?? null, authTag: part(token, 1)?.tag ?? null, authScheme: raw.split(' ')[0] || null }) + '\\n');",
       "  if (u.pathname.startsWith('/user-app/auth/workspace/refresh/')) {",
-      "    if (process.env.FAKE_REFRESH_REJECT === '1') return res(200, { status: -302, msg: 'refresh token expired' });",
-      "    return res(200, { status: 0, data: { workspace_token: process.env.FAKE_NEW_WT, expires_in: 86400, refresh_token: process.env.FAKE_NEW_WRT || token, workspace_id: u.pathname.split('/').pop() } });",
+      "    if (process.env.FAKE_LOGOUT_DURING_REFRESH === '1') fs.rmSync(path.join(process.env.XDG_CONFIG_HOME, 'plaud', 'config.json'), { force: true });",
+      "    if (process.env.FAKE_REFRESH_STATUS) return res(200, { status: Number(process.env.FAKE_REFRESH_STATUS), msg: 'refused by fake' });",
+      "    let issued = null;",
+      "    try { issued = fs.readFileSync(process.env.FAKE_SERVER_STATE, 'utf8'); } catch {}",
+      "    if (!issued || !live(issued)) { issued = process.env.FAKE_NEW_WT; fs.writeFileSync(process.env.FAKE_SERVER_STATE, issued); }",
+      "    return res(200, { status: 0, data: { workspace_token: issued, expires_in: 86400, refresh_token: process.env.FAKE_NEW_WRT || token, workspace_id: u.pathname.split('/').pop() } });",
       "  }",
-      "  if (process.env.FAKE_REJECT_TYP && typOf(token) === process.env.FAKE_REJECT_TYP) return res(401, { detail: 'unauthorized' });",
+      "  const typ = part(token, 0)?.typ;",
+      "  if (!live(token) || (process.env.FAKE_REJECT_TYP && typ === process.env.FAKE_REJECT_TYP) || (process.env.FAKE_REJECT_TAG && part(token, 1)?.tag === process.env.FAKE_REJECT_TAG)) return res(401, { detail: 'unauthorized' });",
       "  return res(200, u.pathname === '/user/me' ? { status: 0, data_user: { email: 'user@example.com' } } : { status: 0, data_file_list: [] });",
       "};",
     ].join("\n"),
@@ -116,6 +130,7 @@ async function cli(home: string, args: string[], { env = {}, input }: { env?: Re
       XDG_CONFIG_HOME: path.join(home, "config"),
       NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
       FAKE_FETCH_LOG: log,
+      FAKE_SERVER_STATE: state,
       ...env,
     },
     stdio: ["pipe", "pipe", "pipe"],
@@ -141,13 +156,14 @@ async function writeCfg(home: string, cfg: Record<string, unknown>) {
   await fs.writeFile(configPath(home), JSON.stringify(cfg));
 }
 
-test("a saved session renews its 24-hour token when it's about to run out, and only then", async () => {
+test("a saved session renews its 24-hour token once it runs out, and only then", async () => {
   await withTemp(async (home) => {
     const refresh = wrt(20);
+    const old = wt(-60, "old");
     const fresh = wt(23 * HOUR_S, "fresh");
-    await writeCfg(home, { authToken: wt(5 * 60, "old"), refreshToken: refresh, workspaceId: WID });
+    await writeCfg(home, { authToken: old, refreshToken: refresh, workspaceId: WID });
 
-    const doc = await cli(home, ["doctor", "--json"], { env: { FAKE_NEW_WT: fresh } });
+    const doc = await cli(home, ["doctor", "--json"], { env: { FAKE_SERVER_WT: old, FAKE_NEW_WT: fresh } });
     assert.equal(doc.exitCode, 0, doc.stderr);
     const refreshCalls = doc.calls.filter((c) => c.path.startsWith("/user-app/auth/workspace/refresh/"));
     assert.equal(refreshCalls.length, 1);
@@ -155,7 +171,8 @@ test("a saved session renews its 24-hour token when it's about to run out, and o
     assert.equal(refreshCalls[0].authTyp, "WRT");
     assert.equal(refreshCalls[0].authScheme, "Bearer");
     // The data calls used the new token, and it was saved.
-    assert.ok(doc.calls.filter((c) => c.path === "/user/me").every((c) => c.authTyp === "WT"));
+    const dataCalls = doc.calls.filter((c) => !c.path.includes("/refresh/"));
+    assert.ok(dataCalls.length > 0 && dataCalls.every((c) => c.authTag === "fresh"));
     assert.equal((await readCfg(home)).authToken, fresh);
     const parsed = JSON.parse(doc.stdout);
     assert.equal(parsed.data.renewable, true);
@@ -163,26 +180,149 @@ test("a saved session renews its 24-hour token when it's about to run out, and o
     assert.match(parsed.data.checks.find((c: any) => c.name === "token.expiry").detail, /^renews daily until /);
 
     // Fresh token: no refresh call.
-    const again = await cli(home, ["auth", "status"], { env: { FAKE_NEW_WT: wt(23 * HOUR_S, "x") } });
+    const again = await cli(home, ["auth", "status"]);
     assert.equal(again.exitCode, 0, again.stderr);
     assert.equal(again.calls.filter((c) => c.path.includes("/refresh/")).length, 0);
     assert.match(again.stdout, /^Signed in as user@example\.com \(config\)\. Session renews daily until \d{4}-\d{2}-\d{2} \(19 days left\)\.$/);
+
+    // Five minutes left is still not worth a call: the service would hand back the same token.
+    await writeCfg(home, { authToken: wt(5 * 60, "soon"), refreshToken: refresh, workspaceId: WID });
+    const soon = await cli(home, ["files", "list", "--json", "--limit", "1"]);
+    assert.equal(soon.exitCode, 0, soon.stderr);
+    assert.equal(soon.calls.filter((c) => c.path.includes("/refresh/")).length, 0);
+  });
+});
+
+test("a renewal that gets the same token back leaves the config file alone", async () => {
+  await withTemp(async (home) => {
+    const current = wt(30, "current");
+    await writeCfg(home, { authToken: current, refreshToken: wrt(20), workspaceId: WID });
+    const before = await fs.readFile(configPath(home), "utf8");
+    const r = await cli(home, ["files", "list", "--json", "--limit", "1"], { env: { FAKE_SERVER_WT: current, FAKE_NEW_WT: wt(DAY_S, "unused") } });
+    assert.equal(r.exitCode, 0, r.stderr);
+    assert.equal(r.calls.filter((c) => c.path.includes("/refresh/")).length, 1);
+    assert.equal(await fs.readFile(configPath(home), "utf8"), before);
+    assert.equal(r.stderr, "");
+  });
+});
+
+test("a token the service rejects early is renewed once and the call retried", async () => {
+  await withTemp(async (home) => {
+    const revoked = wt(2 * HOUR_S, "revoked");
+    await writeCfg(home, { authToken: revoked, refreshToken: wrt(20), workspaceId: WID });
+    const r = await cli(home, ["files", "list", "--json", "--limit", "1"], { env: { FAKE_REJECT_TAG: "revoked", FAKE_NEW_WT: wt(DAY_S, "fresh") } });
+    assert.equal(r.exitCode, 0, r.stderr);
+    assert.deepEqual(
+      r.calls.map((c) => [c.path.includes("/refresh/") ? "refresh" : "data", c.authTag]),
+      [["data", "revoked"], ["refresh", "a"], ["data", "fresh"]],
+    );
+    assert.equal(tokenKind((await readCfg(home)).authToken), "WT");
+    assert.notEqual((await readCfg(home)).authToken, revoked);
+
+    // PLAUD_AUTH_TOKEN is never renewed: the 401 stands.
+    const env = await cli(home, ["files", "list", "--json", "--limit", "1"], { env: { PLAUD_AUTH_TOKEN: revoked, FAKE_REJECT_TAG: "revoked", FAKE_NEW_WT: wt(DAY_S, "x") } });
+    assert.equal(env.exitCode, 1);
+    assert.equal(env.calls.filter((c) => c.path.includes("/refresh/")).length, 0);
+  });
+});
+
+test("a renewal never writes the old session back over a logout that happened meanwhile", async () => {
+  await withTemp(async (home) => {
+    await writeCfg(home, { authToken: wt(-60, "old"), refreshToken: wrt(20), workspaceId: WID });
+    const r = await cli(home, ["files", "list", "--json", "--limit", "1"], { env: { FAKE_LOGOUT_DURING_REFRESH: "1", FAKE_NEW_WT: wt(DAY_S, "fresh") } });
+    assert.equal(r.exitCode, 0, r.stderr);
+    await assert.rejects(fs.readFile(configPath(home)));
+  });
+});
+
+test("a renewed token is still used when the config can't be written", async () => {
+  await withTemp(async (home) => {
+    await writeCfg(home, { authToken: wt(-60, "old"), refreshToken: wrt(20), workspaceId: WID });
+    const dir = path.dirname(configPath(home));
+    await fs.chmod(configPath(home), 0o400);
+    await fs.chmod(dir, 0o500);
+    try {
+      const r = await cli(home, ["files", "list", "--json", "--limit", "1"], { env: { FAKE_NEW_WT: wt(DAY_S, "fresh") } });
+      assert.equal(r.exitCode, 0, r.stderr);
+      assert.match(r.stderr, /renewed the session but couldn't save it/);
+      assert.deepEqual(r.calls.filter((c) => !c.path.includes("/refresh/")).map((c) => c.authTag), ["fresh"]);
+      assert.deepEqual((await fs.readdir(dir)).sort(), ["config.json"], "no temp file left behind");
+    } finally {
+      await fs.chmod(dir, 0o700);
+      await fs.chmod(configPath(home), 0o600);
+    }
   });
 });
 
 test("when renewal is refused the command says so once and carries on with the current token", async () => {
   await withTemp(async (home) => {
-    const current = wt(60, "current");
+    const current = wt(30, "current");
     await writeCfg(home, { authToken: current, refreshToken: wrt(20), workspaceId: WID });
-    const r = await cli(home, ["files", "list", "--json", "--limit", "1"], { env: { FAKE_REFRESH_REJECT: "1" } });
+    const r = await cli(home, ["files", "list", "--json", "--limit", "1"], { env: { FAKE_REFRESH_STATUS: "-420" } });
     assert.equal(r.exitCode, 0, r.stderr);
-    assert.match(r.stderr, /couldn't renew the saved session \(Plaud refused to renew the session \(refresh token expired\)\)/);
+    assert.match(r.stderr, /couldn't renew the saved session \(Plaud refused to renew the session \(refused by fake\)\)/);
     assert.equal((r.stderr.match(/couldn't renew/g) || []).length, 1);
     assert.equal((await readCfg(home)).authToken, current);
 
-    const explicit = await cli(home, ["auth", "refresh", "--json"], { env: { FAKE_REFRESH_REJECT: "1" } });
-    assert.equal(explicit.exitCode, 1);
-    assert.equal(JSON.parse(explicit.stdout).error.code, "AUTH_INVALID");
+    // -420 means the session is over; anything else may pass.
+    const over = await cli(home, ["auth", "refresh", "--json"], { env: { FAKE_REFRESH_STATUS: "-420" } });
+    assert.equal(over.exitCode, 1);
+    assert.equal(JSON.parse(over.stdout).error.code, "AUTH_INVALID");
+    const odd = await cli(home, ["auth", "refresh", "--json"], { env: { FAKE_REFRESH_STATUS: "-500" } });
+    assert.equal(odd.exitCode, 1);
+    const oddErr = JSON.parse(odd.stdout).error;
+    assert.notEqual(oddErr.code, "AUTH_INVALID");
+    assert.equal(oddErr.retryable, true);
+  });
+});
+
+test("auth token never prints a token that has run out", async () => {
+  await withTemp(async (home) => {
+    await writeCfg(home, { authToken: wt(-60), refreshToken: wrt(20), workspaceId: WID });
+    const r = await cli(home, ["auth", "token"], { env: { FAKE_REFRESH_STATUS: "-420" } });
+    assert.equal(r.exitCode, 2);
+    assert.equal(r.stdout, "");
+    assert.match(r.stderr, /ran out .* couldn't be renewed/);
+
+    await writeCfg(home, { authToken: wt(-60), refreshToken: wrt(-1), workspaceId: WID });
+    const ended = await cli(home, ["auth", "token", "--refresh-token"]);
+    assert.equal(ended.exitCode, 2);
+    assert.equal(ended.stdout, "");
+    assert.match(ended.stderr, /session ended/);
+  });
+});
+
+test("login --with-token never passes a rejected token by renewing the saved session", async () => {
+  await withTemp(async (home) => {
+    const saved = { authToken: wt(2 * HOUR_S, "saved"), refreshToken: wrt(20), workspaceId: WID };
+    await writeCfg(home, saved);
+    const r = await cli(home, ["auth", "login", "--with-token", "--json"], { input: wt(10 * HOUR_S, "stale"), env: { FAKE_REJECT_TAG: "stale", FAKE_NEW_WT: wt(DAY_S, "x") } });
+    assert.equal(r.exitCode, 1);
+    assert.equal(JSON.parse(r.stdout).error.code, "AUTH_INVALID");
+    assert.equal(r.calls.filter((c) => c.path.includes("/refresh/")).length, 0);
+    assert.deepEqual(await readCfg(home), saved);
+  });
+});
+
+test("login --har prefers the workspace token, and turns a lone refresh token into a session", async () => {
+  await withTemp(async (home) => {
+    const entry = (method: string, url: string, token: string) => ({ request: { method, url, headers: [{ name: "authorization", value: `bearer ${token}` }] } });
+    const access = wt(20 * HOUR_S, "har");
+    const refresh = wrt(25);
+    const both = path.join(home, "both.har");
+    await fs.mkdir(home, { recursive: true });
+    await fs.writeFile(both, JSON.stringify({ log: { entries: [entry("POST", `https://api.example/user-app/auth/workspace/refresh/${WID}`, refresh), entry("GET", "https://api.example/user/me", access)] } }));
+    const r = await cli(path.join(home, "a"), ["auth", "login", "--har", both, "--json"]);
+    assert.equal(r.exitCode, 0, r.stdout);
+    assert.equal((await readCfg(path.join(home, "a"))).authToken, access);
+
+    const lone = path.join(home, "lone.har");
+    await fs.writeFile(lone, JSON.stringify({ log: { entries: [entry("POST", `https://api.example/user-app/auth/workspace/refresh/${WID}`, refresh)] } }));
+    const minted = wt(DAY_S, "minted");
+    const l = await cli(path.join(home, "b"), ["auth", "login", "--har", lone, "--json"], { env: { FAKE_NEW_WT: minted } });
+    assert.equal(l.exitCode, 0, l.stdout);
+    assert.equal(JSON.parse(l.stdout).data.renewable, true);
+    assert.deepEqual(await readCfg(path.join(home, "b")), { authToken: minted, refreshToken: refresh, workspaceId: WID });
   });
 });
 

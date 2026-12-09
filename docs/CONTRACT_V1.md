@@ -81,7 +81,7 @@ These are best-effort and may expand in the future:
 - `EXISTING_TOKEN_LONGER` (exit `2`): login kept the saved token because it still works and ends later; nothing was saved (`auth login`; `auth logout` first to replace it)
 - `NO_REFRESH_TOKEN` (exit `2`): the saved token is a fixed one and can't renew (`auth token --refresh-token`, `auth refresh`)
 - `LOGIN_FAILED` (exit `1`): the browser sign-in failed or timed out (`auth login`)
-- `AUTH_EXPIRED` (exit `2`): the token's `exp` has passed (deprecated `auth push`)
+- `AUTH_EXPIRED` (exit `2`): the token's `exp` has passed (`auth token`, deprecated `auth push`)
 - `REMOTE_NEWER` (exit `2`): the remote's token lasts longer than this one; nothing was pushed (deprecated `auth push`, override with `--force`)
 - `REMOTE_FAILED` (exit `1`): ssh or the remote `plaud` failed (deprecated `auth push`; `retryable: true` when ssh couldn't connect)
 - `REMOTE_TIMEOUT` (exit `1`, `retryable: true`): ssh didn't answer in time (deprecated `auth push`; the message says whether the token may have been saved)
@@ -95,7 +95,7 @@ These are best-effort and may expand in the future:
 
 Two kinds of saved credential exist:
 
-- **Renewable session** (sign-ins since late 2026): a 24-hour workspace token plus a refresh token. Every command renews the 24-hour token itself when it is within 10 minutes of running out (`POST /user-app/auth/workspace/refresh/<workspaceId>`). The refresh token's own `exp` is fixed when the session starts, about 30 days later, and renewing never moves it. That date is when access ends.
+- **Renewable session** (sign-ins since late 2026): a 24-hour workspace token plus a refresh token. Every command renews the 24-hour token itself (`POST /user-app/auth/workspace/refresh/<workspaceId>`) when it has less than a minute left, and once more if Plaud rejects it mid-command, then retries that call. Plaud hands back the same token until it has run out, so renewing earlier gains nothing; the config is only rewritten when the token changes, and never over a login or logout that happened meanwhile. `PLAUD_AUTH_TOKEN` is never renewed. The refresh token's own `exp` is fixed when the session starts, about 30 days later, and renewing never moves it. That date is when access ends.
 - **Fixed token** (older sign-ins): one token that lasts about 300 days and can't renew. Its `exp` is when access ends.
 
 `auth status`, `auth login`, `auth refresh` and `doctor` report that end date as `expiry`, read from the token claims with no network call:
@@ -112,7 +112,7 @@ Two kinds of saved credential exist:
 
 Every field is `null` when the token has no readable numeric `exp`. `daysLeft` is rounded down to one decimal. `expiresSoon` is true inside the warning window, compared on exact time: 7 days for a renewable session, 14 for a fixed token (`doctor --warn-days` changes it; `0` never warns). Outputs that report `expiry` also carry `renewable` (true for a session).
 
-When a renewal is refused, the command prints one line to stderr (`plaud: couldn't renew the saved session (…)`), carries on with the current token, and the API call fails if that token has run out. `plaud auth refresh` renews on demand and reports the error instead.
+When a renewal is refused, the command prints one line to stderr (`plaud: couldn't renew the saved session (…)`), carries on with the current token, and the API call fails if that token has run out. If the new token can't be saved, the command still uses it and says so on stderr. `plaud auth refresh` renews on demand and reports the error instead: `AUTH_INVALID` only when Plaud says the session is over, otherwise retryable.
 
 ### `plaud auth status --json`
 
@@ -168,11 +168,12 @@ Already signed in with a working token and no `--force`: `{ "ok": true, "data": 
 
 Options:
 - `--with-token`: read a token from stdin instead of opening a browser. A refresh token (from `auth token --refresh-token`) is renewed once right away and saved as a renewable session. A plain token is checked with Plaud first (`/user/me`); `--no-verify` skips that.
-- `--har <path>`: take the first bearer token in a HAR export.
+- `--har <path>`: take a bearer token from a HAR export, preferring the 24-hour workspace token; a HAR holding only the refresh token is renewed into a session.
 - `--force`: open the browser even when already signed in.
 
 Refusals, all before anything is written:
-- A saved token that Plaud still accepts and that ends later than the new one (`EXISTING_TOKEN_LONGER`, exit `2`; `meta.currentExpiry`, `meta.newExpiry`). If Plaud can't be reached to check, the saved one is kept too. Run `plaud auth logout` first to replace it.
+- A saved token that Plaud still accepts and that ends later than the new one (`EXISTING_TOKEN_LONGER`, exit `2`; `meta.currentExpiry`, `meta.newExpiry`, `meta.checked`). If Plaud can't confirm the saved one, it is kept too, with `retryable: true` and `meta.checked: false`. Run `plaud auth logout` first to replace it.
+- A captured token (browser or HAR) that Plaud rejects (`AUTH_INVALID`, exit `1`). If Plaud can't be reached to check one from the browser, it is saved and `validation.ok` is `false`.
 - Not a JWT (`VALIDATION`, exit `2`), rejected by Plaud (`AUTH_INVALID`, exit `1`), Plaud unreachable while checking (that error code, `retryable: true`, exit `1`).
 - Browser sign-in failed or timed out (`LOGIN_FAILED`, exit `1`).
 
@@ -187,7 +188,7 @@ Prints the current token and a newline to stdout, renewing it first if needed. N
 plaud auth token --refresh-token | ssh my-server plaud auth login --with-token
 ```
 
-Exit `2` with `AUTH_MISSING` when not signed in, or `NO_REFRESH_TOKEN` for `--refresh-token` when the saved token is a fixed one (message on stderr, nothing on stdout).
+Exit `2` with nothing on stdout and the reason on stderr: `AUTH_MISSING` when not signed in, `AUTH_EXPIRED` when the token (or, with `--refresh-token`, the session) has run out and couldn't be renewed, or `NO_REFRESH_TOKEN` for `--refresh-token` when the saved token is a fixed one.
 
 ### `plaud auth refresh --json`
 
