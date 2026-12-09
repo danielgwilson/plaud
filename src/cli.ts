@@ -957,7 +957,7 @@ filesCmd
         printJson(fail(makeError(null, { code: "AUTH_MISSING", message: "No auth token. Run `plaud auth login`." })));
       } else {
         // eslint-disable-next-line no-console
-        console.error("No auth token. Use `plaud auth login`, `plaud auth set`, or export `PLAUD_AUTH_TOKEN`.");
+        console.error("No auth token. Use `plaud auth login`, `plaud auth login --with-token`, or export `PLAUD_AUTH_TOKEN`.");
       }
       process.exitCode = 2;
       return;
@@ -2188,7 +2188,7 @@ filesCmd
         printJson(fail(makeError(null, { code: "AUTH_MISSING", message: "No auth token. Run `plaud auth login`." })));
       } else {
         // eslint-disable-next-line no-console
-        console.error("No auth token. Use `plaud auth login`, `plaud auth set`, or export `PLAUD_AUTH_TOKEN`.");
+        console.error("No auth token. Use `plaud auth login`, `plaud auth login --with-token`, or export `PLAUD_AUTH_TOKEN`.");
       }
       process.exitCode = 2;
       return;

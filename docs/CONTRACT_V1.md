@@ -78,50 +78,41 @@ These are best-effort and may expand in the future:
 - `TIMEOUT` (exit `1`, `retryable: true`)
 - `VALIDATION` (exit `2`)
 - `CONFLICT` (exit `2`)
-- `AUTH_EXPIRED` (exit `2`): the token's `exp` has passed (`auth push`)
-- `REMOTE_NEWER` (exit `2`): the remote's token lasts longer than this one; nothing was pushed (`auth push`, override with `--force`)
-- `REMOTE_FAILED` (exit `1`): ssh or the remote `plaud` failed (`auth push`; `retryable: true` when ssh couldn't connect)
-- `REMOTE_TIMEOUT` (exit `1`, `retryable: true`): ssh didn't answer in time (`auth push`; the message says whether the token may have been saved)
-- `REMOTE_CHECK_FAILED` (exit `1`): the token was saved on the remote but `plaud doctor` there failed, or still uses a different token (`auth push`)
+- `EXISTING_TOKEN_LONGER` (exit `2`): login kept the saved token because it still works and ends later; nothing was saved (`auth login`; `auth logout` first to replace it)
+- `NO_REFRESH_TOKEN` (exit `2`): the saved token is a fixed one and can't renew (`auth token --refresh-token`, `auth refresh`)
+- `LOGIN_FAILED` (exit `1`): the browser sign-in failed or timed out (`auth login`)
+- `AUTH_EXPIRED` (exit `2`): the token's `exp` has passed (deprecated `auth push`)
+- `REMOTE_NEWER` (exit `2`): the remote's token lasts longer than this one; nothing was pushed (deprecated `auth push`, override with `--force`)
+- `REMOTE_FAILED` (exit `1`): ssh or the remote `plaud` failed (deprecated `auth push`; `retryable: true` when ssh couldn't connect)
+- `REMOTE_TIMEOUT` (exit `1`, `retryable: true`): ssh didn't answer in time (deprecated `auth push`; the message says whether the token may have been saved)
+- `REMOTE_CHECK_FAILED` (exit `1`): the token was saved on the remote but `plaud doctor` there failed, or still uses a different token (deprecated `auth push`)
 - `CHECK_FAILED` (exit `1`)
 - `UNKNOWN` (exit `1`)
 
 ## Commands (JSON schemas by example)
 
-### Token expiry (`expiry`)
+### Saved credentials and when access ends (`expiry`)
 
-Plaud web tokens are JWTs that last about 300 days and cannot be refreshed: a new one takes a browser login. `auth show`, `auth status`, `auth login`, `auth set`, `auth push` and `doctor` include the token's lifetime, read from its `exp` and `iat` claims with no network call:
+Two kinds of saved credential exist:
+
+- **Renewable session** (sign-ins since late 2026): a 24-hour workspace token plus a refresh token. Every command renews the 24-hour token itself when it is within 10 minutes of running out (`POST /user-app/auth/workspace/refresh/<workspaceId>`). The refresh token's own `exp` is fixed when the session starts, about 30 days later, and renewing never moves it. That date is when access ends.
+- **Fixed token** (older sign-ins): one token that lasts about 300 days and can't renew. Its `exp` is when access ends.
+
+`auth status`, `auth login`, `auth refresh` and `doctor` report that end date as `expiry`, read from the token claims with no network call:
 
 ```json
 {
-  "issuedAt": "2026-05-14T20:51:16.000Z",
-  "expiresAt": "2027-03-10T20:51:16.000Z",
-  "daysLeft": 92.6,
+  "issuedAt": "2026-12-09T20:35:03.000Z",
+  "expiresAt": "2027-01-08T20:35:03.000Z",
+  "daysLeft": 29.9,
   "expired": false,
   "expiresSoon": false
 }
 ```
 
-Every field is `null` when the token has no readable numeric `exp`. `daysLeft` is rounded down to one decimal. `expiresSoon` is true within 14 days of expiry, compared on exact time (`doctor --warn-days` changes the window; `0` never warns).
+Every field is `null` when the token has no readable numeric `exp`. `daysLeft` is rounded down to one decimal. `expiresSoon` is true inside the warning window, compared on exact time: 7 days for a renewable session, 14 for a fixed token (`doctor --warn-days` changes it; `0` never warns). Outputs that report `expiry` also carry `renewable` (true for a session).
 
-### `plaud auth show --json`
-
-Success:
-```json
-{
-  "ok": true,
-  "data": { "hasToken": true, "source": "config", "tokenRedacted": "eyJhbG…abcd", "expiry": { "expiresAt": "…", "daysLeft": 92.6 } }
-}
-```
-
-Failure (`exit 2`):
-```json
-{
-  "ok": false,
-  "error": { "code": "AUTH_MISSING", "message": "No token set", "retryable": false },
-  "meta": { "hasToken": false }
-}
-```
+When a renewal is refused, the command prints one line to stderr (`plaud: couldn't renew the saved session (…)`), carries on with the current token, and the API call fails if that token has run out. `plaud auth refresh` renews on demand and reports the error instead.
 
 ### `plaud auth status --json`
 
@@ -133,98 +124,103 @@ Success:
     "hasToken": true,
     "source": "config",
     "tokenRedacted": "eyJhbG…abcd",
-    "validation": { "ok": true, "me": { "status": 0, "user": { "email": "…" } } },
-    "expiry": { "expiresAt": "…", "daysLeft": 92.6, "expired": false, "expiresSoon": false }
+    "renewable": true,
+    "expiry": { "expiresAt": "2027-01-08T20:35:03.000Z", "daysLeft": 29.9, "expired": false, "expiresSoon": false },
+    "accessExpiresAt": "2026-12-10T20:35:03.000Z",
+    "validation": { "ok": true, "me": { "status": 0, "user": { "email": "…" } } }
   }
+}
+```
+
+`source` is `config` or `env:PLAUD_AUTH_TOKEN`. `accessExpiresAt` is when the current 24-hour token runs out (the same as `expiry.expiresAt` for a fixed token). Exit `1` when Plaud rejects the token.
+
+Failure (`exit 2`):
+```json
+{
+  "ok": false,
+  "error": { "code": "AUTH_MISSING", "message": "No token set", "retryable": false },
+  "meta": { "hasToken": false, "source": null }
 }
 ```
 
 ### `plaud auth login --json`
 
+Without options, opens Chrome on the web app, waits for sign-in, then saves the signed-in workspace session from the app's local storage. If the app hasn't saved one, it asks the signed-in page for a new one. If neither works, it saves the 24-hour token alone and says it won't renew.
+
 Success:
 ```json
 {
   "ok": true,
   "data": {
+    "saved": true,
+    "via": "web-storage",
+    "renewable": true,
     "tokenRedacted": "eyJhbG…abcd",
-    "validation": { "ok": true, "me": { "user": { "email": "…" } } },
-    "expiry": { "expiresAt": "…", "daysLeft": 300 }
+    "expiry": { "expiresAt": "2027-01-08T20:35:03.000Z", "daysLeft": 30 },
+    "validation": { "ok": true, "me": { "user": { "email": "…" } } }
   }
 }
 ```
 
-Notes:
-- This flow opens a browser and captures a Plaud bearer token from an authenticated request to `api.plaud.ai`.
-- Plaud's private web API may reject non-browser request fingerprints at the edge. The CLI intentionally sends browser-like request headers, including a web user-agent, so valid tokens continue to behave like Plaud web-app requests.
+`via` is `web-storage`, `minted`, `header-only` (24-hour token, no renewal), `legacy-token` (an older fixed token), `har`, `token` or `refresh-token`.
 
-### `plaud auth set --json`
-
-Success:
-```json
-{ "ok": true, "data": { "saved": true, "tokenRedacted": "eyJhbG…abcd", "expiry": { "expiresAt": "…", "daysLeft": 92.6 } } }
-```
-
-### `plaud auth push <host> --json`
-
-Copies this machine's token to another machine, for headless hosts that can't run a browser login. Three ssh calls, each `ssh -T -o BatchMode=yes -o ConnectTimeout=15 -- <host> '<command>'`:
-
-1. `<remote-bin> auth show --json`: what the remote has now.
-2. `<remote-bin> auth set --stdin --json`, with the token on ssh's stdin.
-3. `<remote-bin> doctor --json`, unless `--no-verify`.
-
-The token is never in a command line, ssh's environment (`PLAUD_AUTH_TOKEN` is removed before ssh starts), a terminal (`-T`), or the output.
+Already signed in with a working token and no `--force`: `{ "ok": true, "data": { "alreadyLoggedIn": true, "message": "…", "tokenRedacted": "…", "expiry": { … } } }`.
 
 Options:
-- `--remote-bin <path>`: the `plaud` command on the remote. Default `plaud`. When it is a path, its folder is put first on the remote `PATH`, because the CLI runs on `#!/usr/bin/env node` and nvm keeps `node` beside `plaud`. Non-interactive ssh shells usually don't load nvm, so on an nvm host pass the full path, for example `~/.nvm/versions/node/v24.21.0/bin/plaud`. Only path characters are accepted, with an optional leading `~/`.
-- `--force`: replace a remote token that expires later than this one.
-- `--no-verify`: skip the remote `doctor`.
+- `--with-token`: read a token from stdin instead of opening a browser. A refresh token (from `auth token --refresh-token`) is renewed once right away and saved as a renewable session. A plain token is checked with Plaud first (`/user/me`); `--no-verify` skips that.
+- `--har <path>`: take the first bearer token in a HAR export.
+- `--force`: open the browser even when already signed in.
 
 Refusals, all before anything is written:
-- No local token (`AUTH_MISSING`, exit `2`), an expired one (`AUTH_EXPIRED`, exit `2`), or one Plaud rejects (`AUTH_INVALID`, exit `1`). A network error or 5xx while checking returns that error code with `retryable: true`, not `AUTH_INVALID`.
-- The remote's token lasts longer than this one (`REMOTE_NEWER`, exit `2`), unless `--force`. Remote versions before 0.1.22 don't report expiry, so this check is skipped for them.
+- A saved token that Plaud still accepts and that ends later than the new one (`EXISTING_TOKEN_LONGER`, exit `2`; `meta.currentExpiry`, `meta.newExpiry`). If Plaud can't be reached to check, the saved one is kept too. Run `plaud auth logout` first to replace it.
+- Not a JWT (`VALIDATION`, exit `2`), rejected by Plaud (`AUTH_INVALID`, exit `1`), Plaud unreachable while checking (that error code, `retryable: true`, exit `1`).
+- Browser sign-in failed or timed out (`LOGIN_FAILED`, exit `1`).
 
-After saving, `remoteDoctor.sameToken` compares the remote doctor's `expiry.expiresAt` with this token's. `false` fails with `REMOTE_CHECK_FAILED` (something like `PLAUD_AUTH_TOKEN` on the remote overrides its config). `null` means the remote version can't tell.
+Notes:
+- Plaud's private web API may reject non-browser request fingerprints at the edge. The CLI intentionally sends browser-like request headers, including a web user-agent, so valid tokens continue to behave like Plaud web-app requests.
 
-Each ssh call times out after 60 s (`PLAUD_SSH_TIMEOUT_MS`). `PLAUD_SSH_BIN` overrides the `ssh` binary.
+### `plaud auth token`
+
+Prints the current token and a newline to stdout, renewing it first if needed. No JSON: it exists to be piped. `--refresh-token` prints the saved refresh token instead, to sign in another machine:
+
+```bash
+plaud auth token --refresh-token | ssh my-server plaud auth login --with-token
+```
+
+Exit `2` with `AUTH_MISSING` when not signed in, or `NO_REFRESH_TOKEN` for `--refresh-token` when the saved token is a fixed one (message on stderr, nothing on stdout).
+
+### `plaud auth refresh --json`
 
 Success:
 ```json
-{
-  "ok": true,
-  "data": {
-    "host": "vi-vm-01",
-    "remoteBin": "~/.nvm/versions/node/v24.21.0/bin/plaud",
-    "pushed": true,
-    "tokenRedacted": "eyJhbG…abcd",
-    "expiry": { "expiresAt": "2027-03-10T20:51:16.000Z", "daysLeft": 92.6 },
-    "remoteBefore": { "hasToken": true, "source": "config", "expiresAt": "2026-12-02T01:50:35.000Z" },
-    "remoteDoctor": { "ok": true, "checks": [{ "name": "token.valid", "ok": true }], "expiresAt": "2027-03-10T20:51:16.000Z", "sameToken": true }
-  }
-}
+{ "ok": true, "data": { "renewed": true, "tokenRedacted": "eyJhbG…abcd", "accessExpiresAt": "2026-12-10T20:35:03.000Z", "expiry": { "expiresAt": "2027-01-08T20:35:03.000Z" } } }
 ```
 
-Failure (`exit 1`):
-```json
-{
-  "ok": false,
-  "error": { "code": "REMOTE_FAILED", "message": "\"plaud\" was not found on the remote. Pass its full path with --remote-bin (non-interactive ssh shells often skip nvm). Nothing was pushed.", "retryable": false },
-  "meta": { "host": "vi-vm-01", "remoteBin": "plaud", "sshExitCode": 127, "timedOut": false, "stderr": "sh: 1: plaud: not found" }
-}
-```
+`NO_REFRESH_TOKEN` (exit `2`) for a fixed token, `AUTH_INVALID` (exit `1`) when Plaud refuses (the session has probably ended).
 
-### `plaud auth import-har /path/to.har --json`
+### `plaud auth logout --json`
 
 Success:
 ```json
-{ "ok": true, "data": { "imported": true, "tokenRedacted": "eyJhbG…abcd" } }
+{ "ok": true, "data": { "cleared": true, "hadToken": true, "envTokenSet": false } }
 ```
 
-### `plaud auth clear --json`
+Removes `~/.config/plaud/config.json`. It doesn't unset `PLAUD_AUTH_TOKEN`.
 
-Success:
-```json
-{ "ok": true, "data": { "cleared": true } }
-```
+### Deprecated auth commands
+
+Still accepted, hidden from help, and each prints `plaud: \`plaud auth <old>\` is deprecated; use \`<new>\`.` to stderr. Their JSON is unchanged from 0.1.22.
+
+| Old | New | Difference |
+| --- | --- | --- |
+| `auth show --json` | `auth status --json` | `show` makes no network call and no renewal; its `data` has no `validation`. |
+| `auth set --stdin --json` | `auth login --with-token --json` | `set` saves without the longer-token check or the `/user/me` check (a refresh token is still renewed once). |
+| `auth import-har <path> --json` | `auth login --har <path> --json` | `import-har` skips the longer-token check. `data`: `{ "imported": true, "tokenRedacted": "…" }`. |
+| `auth clear --json` | `auth logout --json` | `data`: `{ "cleared": true }`. |
+| `auth push <host> --json` | `auth token --refresh-token \| ssh <host> plaud auth login --with-token` | See below. Refuses a renewable session (`VALIDATION`, exit `2`). |
+
+`auth push <host>` copies a fixed token over ssh in three calls (`ssh -T -o BatchMode=yes -o ConnectTimeout=15 -- <host> '<command>'`): `<remote-bin> auth show --json`, `<remote-bin> auth set --stdin --json` with the token on stdin, then `<remote-bin> doctor --json` unless `--no-verify`. `--remote-bin <path>` puts that path's folder first on the remote `PATH` (nvm keeps `node` beside `plaud`). It refuses, before writing anything: no local token (`AUTH_MISSING`), an expired one (`AUTH_EXPIRED`), one Plaud rejects (`AUTH_INVALID`), or a remote token that lasts longer (`REMOTE_NEWER`, unless `--force`). ssh problems give `REMOTE_FAILED` or `REMOTE_TIMEOUT`; a failing or mismatched remote doctor gives `REMOTE_CHECK_FAILED`. Each ssh call times out after 60 s (`PLAUD_SSH_TIMEOUT_MS`); `PLAUD_SSH_BIN` overrides `ssh`.
+
 
 ### `plaud whoami --json`
 
@@ -240,7 +236,7 @@ Notes:
 
 Checks, in order: `token.present`, `token.expiry`, `token.valid`, `api.listRecordings`. Read them by `name`, not position.
 
-`token.expiry` fails only once the token has expired. Within the warning window (14 days, or `--warn-days <n>`) it passes and carries a `warning` string, so a scheduled job can alert before anything breaks without treating it as an outage.
+`token.expiry` fails only once access has ended (see `expiry` above). Within the warning window (7 days for a renewable session, 14 for a fixed token, or `--warn-days <n>`) it passes and carries a `warning` string, so a scheduled job can alert before anything breaks without treating it as an outage. Its `detail` reads `renews daily until <date> (<n> days left)` for a session and `expires <date> (<n> days left)` for a fixed token.
 
 Success:
 ```json
@@ -249,11 +245,12 @@ Success:
   "data": {
     "checks": [
       { "name": "token.present", "ok": true },
-      { "name": "token.expiry", "ok": true, "detail": "expires 2027-03-10 (5 days left)", "warning": "Token expires 2027-03-10 (5 days left). Run `plaud auth login --force`, then `plaud auth push <host>` for any other machine using it." },
+      { "name": "token.expiry", "ok": true, "detail": "renews daily until 2027-01-08 (5 days left)", "warning": "Session ends 2027-01-08 (5 days left). Run `plaud auth login --force` to start a new session, then `plaud auth token --refresh-token | ssh <host> plaud auth login --with-token` for any other machine using it." },
       { "name": "token.valid", "ok": true, "detail": null },
       { "name": "api.listRecordings", "ok": true }
     ],
-    "expiry": { "expiresAt": "2027-03-10T20:51:16.000Z", "daysLeft": 5, "expired": false, "expiresSoon": true }
+    "expiry": { "expiresAt": "2027-01-08T20:35:03.000Z", "daysLeft": 5, "expired": false, "expiresSoon": true },
+    "renewable": true
   }
 }
 ```

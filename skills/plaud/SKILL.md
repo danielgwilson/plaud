@@ -105,16 +105,23 @@ plaud files search "pilot customer rollout" --snippets --json
 
 ## Auth (only when needed)
 
-If `plaud doctor --json` indicates missing auth:
+If `plaud doctor --json` indicates missing or ended auth:
 
-- Best UX (interactive): `plaud auth login` (opens a browser, captures token, closes when done)
-- Headless/remote:
-  - From a machine with a working login: `plaud auth push <ssh-host> --remote-bin <remote plaud path>` (token goes over ssh stdin, then `plaud doctor` runs on the remote), or
-  - `plaud auth set --stdin` (paste token via stdin), or
-  - `PLAUD_AUTH_TOKEN=... plaud doctor --json` (ephemeral; avoid saving)
+- Interactive: `plaud auth login` (opens Chrome, the person signs in, the session is saved). Only a person can do this step; ask them, don't try to sign in for them.
+- Headless/remote, from a machine that is signed in: `plaud auth token --refresh-token | ssh <host> plaud auth login --with-token` (the token goes over ssh stdin). For an older fixed token, pipe `plaud auth token` instead.
+- Ephemeral: `PLAUD_AUTH_TOKEN=... plaud doctor --json` (nothing saved).
+- HAR import (`plaud auth login --har <path>`) is a last resort: HARs often contain sensitive data.
 
-Tokens last about 300 days and can't be refreshed. Before asking someone to log in again, check `expiry` in `plaud auth show --json` on every machine: another machine may still hold a valid token that `auth push` can copy. `plaud doctor --json` fails the `token.expiry` check once expired and adds a `warning` to it 14 days before; scheduled jobs should surface that warning.
-- HAR import exists (`plaud auth import-har ...`) but is a last resort (HARs often contain sensitive data).
+How long access lasts:
+- Sign-ins since late 2026 give a renewable session: the CLI renews its 24-hour token by itself until the session ends about 30 days after sign-in. Renewing never moves that date, so someone has to sign in about monthly.
+- Older sign-ins gave a fixed token lasting about 300 days.
+- `expiry` in `plaud auth status --json` or `plaud doctor --json` is the end date either way, and `renewable` says which kind it is. `doctor` fails `token.expiry` once it has passed and adds a `warning` 7 days before for a session (14 for a fixed token). Scheduled jobs should surface that warning.
+- Before asking someone to sign in again, check `expiry` on every machine: another may still hold a working session that the pipe above can copy.
+- `plaud auth login` won't replace a saved token that still works and lasts longer (exit 2, `EXISTING_TOKEN_LONGER`). Don't work around it with `auth logout` unless the person asked to replace the token.
+
+Never run `plaud auth token` except piped straight into another command: it prints a full token.
+
+Older command names (`auth show`, `auth set --stdin`, `auth import-har`, `auth clear`, `auth push`) still work but are deprecated; use the names above.
 
 ## Hard constraints (security)
 
