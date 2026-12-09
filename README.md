@@ -73,38 +73,47 @@ Requirements:
 
 ## Auth
 
-Preferred (easy onboarding, stores token locally):
+Sign in (opens Chrome; saves the session to `~/.config/plaud/config.json`, mode 0600):
 
 ```bash
 plaud auth login
 ```
 
-Verify:
+Check it:
 
 ```bash
 plaud auth status
 plaud doctor
 ```
 
-Both show when the token expires. Plaud web tokens last about 300 days and can't be refreshed; the next one takes another browser login. `plaud doctor` fails once the token has expired and warns 14 days before (`--warn-days` changes that).
+| Command | What it does |
+| --- | --- |
+| `plaud auth login` | Sign in through the browser. `--force` signs in again when already signed in. |
+| `plaud auth login --with-token` | Save a token read from stdin instead (checked with Plaud first; `--no-verify` skips that). |
+| `plaud auth login --har <path>` | Take the token from a HAR export. Last resort: HARs hold sensitive data. |
+| `plaud auth status` | Who is signed in, where the token comes from, and when access ends. |
+| `plaud auth token` | Print the current token for piping into another command. `--refresh-token` prints the refresh token. |
+| `plaud auth refresh` | Renew the 24-hour token now. Normally automatic. |
+| `plaud auth logout` | Remove the saved token from this machine. |
+
+**How long a sign-in lasts.** Since late 2026 a sign-in gives a 24-hour token plus a refresh token. The CLI renews the 24-hour token by itself whenever a command runs, until the session ends about 30 days after sign-in. Renewing doesn't move that date, so plan to sign in about once a month. Sign-ins from before the change gave a single token that lasts about 300 days and doesn't renew; those keep working until they expire. `plaud auth status` and `plaud doctor` show the end date either way, and `doctor` fails once it has passed and warns before it (7 days ahead for a renewable session, 14 for a fixed token; `--warn-days` changes that).
+
+**Login won't make things worse.** If the saved token still works and lasts longer than the new one, login keeps it and says so (exit 2, `EXISTING_TOKEN_LONGER`). To replace it anyway, run `plaud auth logout` first.
 
 ### Headless machines
 
-A server or VM can't run the browser login, so log in on a machine that can and push the token over ssh:
+A server or VM can't open the browser, so sign in on a machine that can and pipe the session over ssh:
 
 ```bash
-plaud auth login --force
-plaud auth push my-server --remote-bin '~/.nvm/versions/node/v24.21.0/bin/plaud'
+plaud auth login
+plaud auth token --refresh-token | ssh my-server plaud auth login --with-token
 ```
 
-`auth push` sends the token on ssh's stdin into `plaud auth set --stdin` on the remote, so it never shows up in a command line or on screen, then runs `plaud doctor` there and checks it is using the new token. It refuses to push a token that is expired or rejected, and won't replace a remote token that lasts longer unless you pass `--force`. Non-interactive ssh shells usually don't load nvm, so on an nvm host point `--remote-bin` at the `plaud` inside the nvm folder; push puts that folder (which also holds `node`) on the remote PATH. Several machines can share one token; when it nears expiry, log in again and push to each.
+The token travels on ssh's stdin, so it never shows up in a command line or on screen. The server renews the 24-hour token itself until the session ends, then needs the same pipe again after the next sign-in. For an older fixed token, pipe `plaud auth token` instead.
 
-Fallbacks:
+Non-interactive ssh shells often don't load nvm, so `plaud` may not be on the server's PATH over ssh. Link it somewhere that is (`ln -s "$(command -v plaud)" ~/.local/bin/plaud` on the server) or call it by its full path.
 
-```bash
-plaud auth set --stdin
-plaud auth import-har /path/to/web.plaud.ai.har
-```
+Older names still work but print a pointer to the new one: `auth show` (now `status`), `auth set --stdin` (now `login --with-token`), `auth import-har` (now `login --har`), `auth clear` (now `logout`), and `auth push` (now the pipe above; it still copies fixed tokens).
 
 Or via env var (no local storage):
 

@@ -1,4 +1,5 @@
-import { readConfig } from "./config.js";
+import { readConfig, writeConfig } from "./config.js";
+import { subjectOf, tokenExpiry, tokenKind, workspaceIdOf } from "./token-info.js";
 
 const BASE_URL = "https://api.plaud.ai";
 const BROWSER_USER_AGENT =
@@ -16,14 +17,163 @@ function cleanToken(token: string): string {
     .replace(/^bearer\s+/i, "");
 }
 
+// The token every API call sends: PLAUD_AUTH_TOKEN if set, else the saved one.
+// A saved renewable session gets its 24-hour token renewed here, and again in plaudRequest on a 401.
 export async function resolveAuthToken(): Promise<string> {
   if (process.env.PLAUD_AUTH_TOKEN) return cleanToken(process.env.PLAUD_AUTH_TOKEN);
-
-  const config = await readConfig();
-  if (config?.authToken) return cleanToken(config.authToken);
-
-  return "";
+  return await resolveSavedToken();
 }
+
+// Plaud hands back the same 24-hour token until it has run out (seen 2026-12-09), so renewing
+// early gains nothing. Renew when it is about to end, and on a 401 (a long command that started
+// with a token that has since run out).
+const RENEW_MARGIN_MS = 60_000;
+// Rejection messages that mean the session itself is over, not a passing error.
+const SESSION_OVER_STATUSES = new Set([-420]);
+let renewWarningShown = false;
+// Tokens this process already renewed away from, so a long command still holding the old one
+// switches to the new one without renewing again on every call.
+const renewedFrom = new Map<string, string>();
+
+function warnOnce(message: string): void {
+  if (renewWarningShown) return;
+  renewWarningShown = true;
+  process.stderr.write(`plaud: ${message}\n`);
+}
+
+export async function resolveSavedToken(): Promise<string> {
+  const config = await readConfig();
+  if (!config?.authToken) return "";
+  const token = cleanToken(config.authToken);
+  if (!config.refreshToken) return token;
+
+  const exp = tokenExpiry(token).expiresAt;
+  if (exp && Date.parse(exp) - Date.now() > RENEW_MARGIN_MS) return token;
+  // Session over: renewing can't work. The API call fails, and `plaud doctor` says why.
+  if (tokenExpiry(config.refreshToken).expired) return token;
+
+  try {
+    return (await renewSavedSession()).authToken;
+  } catch (err: any) {
+    warnOnce(`couldn't renew the saved session (${err?.message || err}). Using the current token.`);
+    return token;
+  }
+}
+
+// plaudRequest got a 401 with `token`. If that token belongs to the saved session, return a newer
+// one to retry with (renewing if needed); otherwise null and the 401 stands.
+async function tokenAfterRejection(token: string): Promise<string | null> {
+  if (process.env.PLAUD_AUTH_TOKEN) return null;
+  const known = renewedFrom.get(token);
+  if (known) return known;
+  const config = await readConfig();
+  if (!config?.authToken || !config.refreshToken) return null;
+  const saved = cleanToken(config.authToken);
+  const sessionWid = config.workspaceId || workspaceIdOf(config.refreshToken);
+  if (saved !== token) {
+    // Another command may have renewed in the meantime: use the saved token if it is the same
+    // person's token for the same workspace.
+    const sameSession =
+      tokenKind(token) === "WT" &&
+      !!sessionWid &&
+      workspaceIdOf(token) === sessionWid &&
+      !!subjectOf(token) &&
+      subjectOf(token) === subjectOf(saved);
+    return sameSession && !tokenExpiry(saved).expired ? saved : null;
+  }
+  if (tokenExpiry(config.refreshToken).expired) return null;
+  try {
+    const next = await renewSavedSession();
+    if (next.authToken === token) return null;
+    renewedFrom.set(token, next.authToken);
+    return next.authToken;
+  } catch (err: any) {
+    warnOnce(`couldn't renew the saved session (${err?.message || err}).`);
+    return null;
+  }
+}
+
+export type RenewResult = {
+  authToken: string;
+  refreshToken: string;
+  workspaceId: string;
+  // written: saved. unchanged: Plaud handed back the same tokens. superseded: a login or logout
+  // happened meanwhile, so nothing was written over it. failed: couldn't write the config.
+  saved: "written" | "unchanged" | "superseded" | "failed";
+  saveError?: string;
+};
+
+// One renewal at a time per process: concurrent calls that all got a 401 share it.
+let renewInFlight: Promise<RenewResult> | null = null;
+
+// Ask Plaud for a 24-hour token with the saved refresh token, and save it if it changed.
+// Returns the new tokens even when saving fails, so the command can still use them.
+export function renewSavedSession(): Promise<RenewResult> {
+  renewInFlight ??= renewOnce().finally(() => {
+    renewInFlight = null;
+  });
+  return renewInFlight;
+}
+
+async function renewOnce(): Promise<RenewResult> {
+  const config = await readConfig();
+  if (!config?.refreshToken) throw new Error("The saved sign-in can't renew (no refresh token). Run `plaud auth login`.");
+  const used = config.refreshToken;
+  const next = await refreshWorkspaceToken({ refreshToken: used, workspaceId: config.workspaceId });
+  if (next.authToken === cleanToken(config.authToken ?? "") && next.refreshToken === used) return { ...next, saved: "unchanged" };
+  try {
+    // Re-read: a login or logout may have happened while this waited on the network.
+    // Only write over the session this renewal started from.
+    const latest = await readConfig();
+    if (latest?.refreshToken !== used) return { ...next, saved: "superseded" };
+    await writeConfig({ ...latest, ...next });
+    return { ...next, saved: "written" };
+  } catch (err: any) {
+    const saveError = String(err?.message || err);
+    warnOnce(`renewed the session but couldn't save it (${saveError}); this command still uses the new token.`);
+    return { ...next, saved: "failed", saveError };
+  }
+}
+
+// POST /user-app/auth/workspace/refresh/<workspaceId> with the refresh token as the bearer.
+// The refresh token's end date never moves, so a session lasts until that date however often
+// it's renewed.
+export async function refreshWorkspaceToken({
+  refreshToken,
+  workspaceId,
+}: {
+  refreshToken: string;
+  workspaceId?: string;
+}): Promise<{ authToken: string; refreshToken: string; workspaceId: string }> {
+  const wid = workspaceId || workspaceIdOf(refreshToken);
+  if (!wid) throw new Error("The refresh token has no workspace id");
+  const res = await plaudRequest({
+    token: refreshToken,
+    endpoint: `/user-app/auth/workspace/refresh/${encodeURIComponent(wid)}`,
+    method: "POST",
+    body: {},
+    timeoutMs: 15_000,
+    retries: 2,
+    renewOn401: false,
+    // Spelled the way the web app sends it.
+    headers: { authorization: `Bearer ${cleanToken(refreshToken)}` },
+  });
+  const data = res?.data;
+  const authToken = data?.workspace_token ?? data?.access_token;
+  if (res?.status !== 0 || typeof authToken !== "string" || !authToken) {
+    const error = new Error(`Plaud refused to renew the session${res?.msg ? ` (${res.msg})` : ""}`) as PlaudApiError;
+    // Only a known "session over" answer means signing in again; anything else may pass.
+    if (SESSION_OVER_STATUSES.has(res?.status)) error.status = 401;
+    error.data = { status: res?.status ?? null, msg: res?.msg ?? null };
+    throw error;
+  }
+  return {
+    authToken: cleanToken(authToken),
+    refreshToken: typeof data.refresh_token === "string" && data.refresh_token ? cleanToken(data.refresh_token) : refreshToken,
+    workspaceId: typeof data.workspace_id === "string" && data.workspace_id ? data.workspace_id : wid,
+  };
+}
+
 
 async function readJsonOrThrow(response: Response): Promise<any> {
   let data: any;
@@ -52,6 +202,7 @@ export async function plaudRequest({
   timeoutMs = 30_000,
   retries = 4,
   headers: extraHeaders,
+  renewOn401 = true,
 }: {
   token: string;
   endpoint: string;
@@ -60,7 +211,10 @@ export async function plaudRequest({
   timeoutMs?: number;
   retries?: number;
   headers?: Record<string, string>;
+  // On a 401 with the saved session's token, renew it and retry once.
+  renewOn401?: boolean;
 }): Promise<any> {
+  let renewTried = false;
   const url = `${BASE_URL}${endpoint}`;
   const headers: Record<string, string> = {
     accept: "application/json, text/plain, */*",
@@ -88,8 +242,17 @@ export async function plaudRequest({
       });
       return await readJsonOrThrow(response);
     } catch (error: any) {
-      const isLast = attempt === retries;
       const status = error?.status as number | undefined;
+      if (status === 401 && renewOn401 && !renewTried) {
+        renewTried = true;
+        const fresh = await tokenAfterRejection(cleanToken(token));
+        if (fresh) {
+          headers.authorization = `bearer ${fresh}`;
+          attempt--;
+          continue;
+        }
+      }
+      const isLast = attempt === retries;
       const transient =
         error?.name === "AbortError" ||
         status === 429 ||
@@ -108,8 +271,10 @@ export async function plaudRequest({
   throw new Error("Request failed");
 }
 
-export async function getMe({ token }: { token: string }): Promise<any> {
-  return await plaudRequest({ token, endpoint: "/user/me", timeoutMs: 15_000, retries: 1 });
+// renewOn401: false checks exactly the token given (login checking a new token must never pass
+// because the saved session renewed itself).
+export async function getMe({ token, renewOn401 = true }: { token: string; renewOn401?: boolean }): Promise<any> {
+  return await plaudRequest({ token, endpoint: "/user/me", timeoutMs: 15_000, retries: 1, renewOn401 });
 }
 
 export async function getRecordingTempUrls({ token, id }: { token: string; id: string }): Promise<any> {
@@ -121,7 +286,7 @@ function parseFileListResponse(listResponse: any): any[] {
   if (!listResponse || typeof listResponse !== "object") return [];
 
   if (listResponse.detail && String(listResponse.detail).toLowerCase().includes("token")) {
-    throw new Error("Auth token expired/invalid. Re-run `plaud auth set`.");
+    throw new Error("Auth token expired/invalid. Run `plaud auth login`.");
   }
 
   if (listResponse.status !== undefined && listResponse.status !== 0) {

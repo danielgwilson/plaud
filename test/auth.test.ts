@@ -408,6 +408,6 @@ test("auth show and auth status include the expiry", async () => {
 
     const status = await runAuthCli(tmp, ["auth", "status"], { token: tokenExpiringIn(30) });
     assert.equal(status.exitCode, 0, status.stderr);
-    assert.match(status.stdout, /token expires \d{4}-\d{2}-\d{2} \((29|30) days left\)/);
+    assert.match(status.stdout, /Token expires \d{4}-\d{2}-\d{2} \((29|30) days left\)/);
   });
 });
