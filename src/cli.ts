@@ -6,12 +6,20 @@ import { Command } from "commander";
 import { clearConfig, readConfig, redactToken } from "./config.js";
 import { exportRecordings } from "./export.js";
 import { downloadRecording } from "./download.js";
-import { getMe, resolveAuthToken } from "./plaud-api.js";
+import { getMe, renewSavedSession, resolveAuthToken } from "./plaud-api.js";
 import { fail, makeError, ok, printJson } from "./output.js";
 import { webUrl } from "./web.js";
 import { parseSegmentAssignments, parseSpeakerMap, parseSummaryMap, planSpeakerApply, SpeakerApplyInputError } from "./speakers.js";
-import { captureTokenFromBrowser, importTokenFromHar, saveToken, validateToken } from "./auth.js";
-import { DEFAULT_EXPIRY_WARN_DAYS, describeExpiry, tokenExpiry } from "./token-info.js";
+import {
+  captureSessionFromBrowser,
+  credentialFromInput,
+  importTokenFromHar,
+  saveCredential,
+  saveToken,
+  shouldKeepSavedCredential,
+  validateToken,
+} from "./auth.js";
+import { credentialExpiry, describeCredential, describeExpiry, tokenExpiry, type SavedCredential } from "./token-info.js";
 import { describeSshFailure, parseJsonOutput, PushInputError, remoteCommand, runSsh, type SshResult, validatePushTarget } from "./push.js";
 import {
   clearStore,
@@ -42,7 +50,7 @@ async function requireToken({ json }: { json?: boolean }): Promise<string> {
   if (json) printJson(fail(err));
   else {
     // eslint-disable-next-line no-console
-    console.error("No auth token. Use `plaud auth login`, `plaud auth set --stdin`, or export `PLAUD_AUTH_TOKEN`.");
+    console.error("No auth token. Use `plaud auth login`, `plaud auth login --with-token`, or export `PLAUD_AUTH_TOKEN`.");
   }
   process.exitCode = 2;
   return "";
@@ -152,359 +160,514 @@ function createStatusRenderer() {
 const program = new Command();
 program.name("plaud").description("Export Plaud recordings and transcripts").version(getCliVersion());
 
-program
-  .command("auth")
-  .description("Manage Plaud auth token")
-  .addCommand(
-    new Command("show")
-      .description("Show token source (redacted)")
-      .option("--json", "Print JSON")
-      .action(async (opts: { json?: boolean }) => {
-        const cfg = await readConfig();
-        const env = process.env.PLAUD_AUTH_TOKEN;
-        const token = env || cfg?.authToken || "";
-        if (!token) {
-          if (opts.json) {
-            printJson(fail(makeError(null, { code: "AUTH_MISSING", message: "No token set" }), { hasToken: false }));
-          } else {
-            // eslint-disable-next-line no-console
-            console.log("No token set. Use `plaud auth login`, `plaud auth set`, or export `PLAUD_AUTH_TOKEN`.");
-          }
-          process.exitCode = 2;
-          return;
-        }
-        const source = env ? "env:PLAUD_AUTH_TOKEN" : "config";
-        const tokenRedacted = redactToken(token);
-        const expiry = tokenExpiry(token);
-        if (opts.json) {
-          printJson(ok({ hasToken: true, source, tokenRedacted, expiry }));
-        } else {
+// ---- auth ----
+// Names follow gh: login (browser, or --with-token from stdin, or --har), logout, status, token, refresh.
+// The old names (show, set, import-har, clear, push) still work, hidden, and point to the new one.
+
+function cleanCliToken(token: string): string {
+  return String(token || "")
+    .trim()
+    .replace(/^bearer\s+/i, "");
+}
+
+async function currentCredential(): Promise<{ cred: SavedCredential | null; source: string | null }> {
+  if (process.env.PLAUD_AUTH_TOKEN) return { cred: { authToken: cleanCliToken(process.env.PLAUD_AUTH_TOKEN) }, source: "env:PLAUD_AUTH_TOKEN" };
+  const cfg = await readConfig();
+  if (!cfg?.authToken) return { cred: null, source: null };
+  return { cred: { authToken: cfg.authToken, refreshToken: cfg.refreshToken, workspaceId: cfg.workspaceId }, source: "config" };
+}
+
+function deprecated(oldName: string, replacement: string): void {
+  process.stderr.write(`plaud: \`plaud auth ${oldName}\` is deprecated; use \`${replacement}\`.\n`);
+}
+
+function failAuth(json: boolean | undefined, code: string, message: string, exitCode: number, meta?: Record<string, unknown>, retryable = false): void {
+  process.exitCode = exitCode;
+  if (json) printJson(fail({ ...makeError(null, { code, message }), retryable }, meta));
+  else {
+    // eslint-disable-next-line no-console
+    console.error(message);
+  }
+}
+
+const COPY_HINT = "plaud auth token --refresh-token | ssh <host> plaud auth login --with-token";
+
+// `auth status`, and the hidden `auth show` (offline: no call to Plaud, no renewal).
+async function runAuthStatus(opts: { json?: boolean; offline?: boolean }): Promise<void> {
+  const { cred: before, source } = await currentCredential();
+  if (!before) {
+    if (opts.json) printJson(fail(makeError(null, { code: "AUTH_MISSING", message: "No token set" }), { hasToken: false, source }));
+    else {
+      // eslint-disable-next-line no-console
+      console.log("Not signed in. Run `plaud auth login`.");
+    }
+    process.exitCode = 2;
+    return;
+  }
+  const token = opts.offline ? cleanCliToken(before.authToken) : await resolveAuthToken();
+  // Re-read: resolving may have renewed the 24-hour token.
+  const cred = opts.offline || source !== "config" ? before : (await currentCredential()).cred ?? before;
+  const renewable = !!cred.refreshToken;
+  const expiry = credentialExpiry(cred);
+  const accessExpiresAt = renewable ? tokenExpiry(token).expiresAt : expiry.expiresAt;
+  const tokenRedacted = redactToken(token);
+  const lifetime = describeCredential(cred, expiry);
+
+  if (opts.offline) {
+    if (opts.json) printJson(ok({ hasToken: true, source, tokenRedacted, renewable, expiry, accessExpiresAt }));
+    else {
+      // eslint-disable-next-line no-console
+      console.log(`${source}: ${tokenRedacted}, ${lifetime}.`);
+    }
+    return;
+  }
+
+  const validation = await validateToken(token);
+  if (opts.json) {
+    printJson(ok({ hasToken: true, source, tokenRedacted, renewable, expiry, accessExpiresAt, validation }));
+  } else if (validation.ok) {
+    const who = pickUserLabel(validation.me);
+    // eslint-disable-next-line no-console
+    console.log(`Signed in${who ? ` as ${who}` : ""} (${source}). ${renewable ? "Session" : "Token"} ${lifetime}.`);
+  } else {
+    // eslint-disable-next-line no-console
+    console.log(`Saved token rejected: ${validation.reason}. It ${lifetime}. Run \`plaud auth login\`.`);
+  }
+  if (!validation.ok) process.exitCode = 1;
+}
+
+function describeSaved(cred: SavedCredential, via: string): string {
+  const expiry = credentialExpiry(cred);
+  if (cred.refreshToken) return `Saved a renewable session: it ${describeCredential(cred, expiry)}.`;
+  if (via === "header-only") {
+    return `Saved a 24-hour token (it ${describeExpiry(expiry)}): Plaud didn't hand over a refresh token this time, so it won't renew.`;
+  }
+  return `Saved token ${redactToken(cred.authToken)}. It ${describeExpiry(expiry)}.`;
+}
+
+const authCmd = program.command("auth").description("Sign in to Plaud and manage the saved token");
+
+authCmd
+  .command("login")
+  .description("Sign in through a browser and save the session (renews daily for about 30 days)")
+  .option("--with-token", "Read a token from stdin instead of opening a browser; a refresh token from `auth token --refresh-token` also works")
+  .option("--har <path>", "Take the token from a HAR file (last resort: HARs hold sensitive data)")
+  .option("--force", "Open the browser even if already signed in", false)
+  .option("--no-verify", "With --with-token: save without checking the token with Plaud first")
+  .option("--timeout-ms <n>", "Timeout waiting for sign-in (ms)", (v) => Number(v), 180000)
+  .option("--url <url>", "Sign-in page to open", "https://web.plaud.ai/")
+  .option("--channel <channel>", "Browser channel (chrome or msedge)", "chrome")
+  .option("--headless", "Run headless (not recommended for sign-in)", false)
+  .option("--json", "Print JSON")
+  .action(
+    async (opts: {
+      withToken?: boolean;
+      har?: string;
+      force?: boolean;
+      verify: boolean;
+      timeoutMs: number;
+      url: string;
+      channel: string;
+      headless?: boolean;
+      json?: boolean;
+    }) => {
+      if (opts.withToken && opts.har) return failAuth(opts.json, "VALIDATION", "Use one of --with-token or --har.", 2);
+
+      let cred: SavedCredential;
+      let via: string;
+      if (opts.withToken) {
+        if (process.stdin.isTTY && !opts.json) {
           // eslint-disable-next-line no-console
-          console.log(`${source}: ${tokenRedacted}. Token ${describeExpiry(expiry)}.`);
+          console.error("Paste the token, then press Ctrl-D.");
         }
-      }),
-  )
-  .addCommand(
-    new Command("status")
-      .description("Check whether the current token is set and valid")
-      .option("--json", "Print JSON")
-      .action(async (opts: { json?: boolean }) => {
-        const env = process.env.PLAUD_AUTH_TOKEN;
-        const cfg = await readConfig();
-        const token = await resolveAuthToken();
-        const source = env ? "env:PLAUD_AUTH_TOKEN" : cfg?.authToken ? "config" : null;
-
-        if (!token) {
-          if (opts.json) {
-            printJson(fail(makeError(null, { code: "AUTH_MISSING", message: "No token set" }), { hasToken: false, source }));
-          } else {
-            // eslint-disable-next-line no-console
-            console.log("No token set. Run `plaud auth login`.");
-          }
-          process.exitCode = 2;
-          return;
-        }
-
-        const validation = await validateToken(token);
-        const tokenRedacted = redactToken(token);
-        const meLabel = validation.ok ? pickUserLabel(validation.me) : "";
-        const expiry = tokenExpiry(token);
-
-        if (opts.json) {
-          printJson(ok({ hasToken: true, source, tokenRedacted, validation, expiry }));
-        } else if (validation.ok) {
-          // eslint-disable-next-line no-console
-          console.log(`Logged in${meLabel ? ` as ${meLabel}` : ""} (${source || "unknown source"}), token ${describeExpiry(expiry)}`);
-        } else {
-          // eslint-disable-next-line no-console
-          console.log(`Token present but invalid: ${validation.reason}. Token ${describeExpiry(expiry)}.`);
-        }
-
-        if (!validation.ok) process.exitCode = 1;
-      }),
-  )
-  .addCommand(
-    new Command("login")
-      .description("Open a browser, login to Plaud, and capture the auth token")
-      .option("--timeout-ms <n>", "Timeout waiting for login (ms)", (v) => Number(v), 180000)
-      .option("--url <url>", "Login URL to open", "https://app.plaud.ai")
-      .option("--channel <channel>", "Browser channel (chrome or msedge)", "chrome")
-      .option("--headless", "Run headless (not recommended for login)", false)
-      .option("--force", "Capture even if an existing token is valid", false)
-      .option("--json", "Print JSON")
-      .action(async (opts: { timeoutMs: number; url: string; channel: string; headless?: boolean; force?: boolean; json?: boolean }) => {
+        const input = (await readStdin()).trim();
         try {
-          const existing = await resolveAuthToken();
-          if (existing && !opts.force) {
-            const existingValidation = await validateToken(existing);
-            if (existingValidation.ok) {
-              const existingExpiry = tokenExpiry(existing);
-              const msg = `Already logged in (existing token is valid and ${describeExpiry(existingExpiry)}). Use --force to recapture.`;
-              if (opts.json) {
-                printJson(ok({ alreadyLoggedIn: true, message: msg, tokenRedacted: redactToken(existing), expiry: existingExpiry }));
-              } else {
-                // eslint-disable-next-line no-console
-                console.log(msg);
-              }
-              return;
-	          }
-	        }
-
-	        const status = opts.json ? null : createStatusRenderer();
-	        status?.start("Waiting for login");
-	        const token = await captureTokenFromBrowser({
-	          url: opts.url,
-	          timeoutMs: Math.max(10_000, Number(opts.timeoutMs || 180000)),
-	          channel: opts.channel,
-	          headless: !!opts.headless,
-	          onStatus: (s) => status?.update(s),
-	        });
-
-	        status?.update({ msg: "Saving token" });
-	        const saved = await saveToken(token);
-	        status?.update({ msg: "Validating token" });
-	        const validation = await validateToken(saved);
-	        status?.done(validation.ok ? "Login complete" : "Token saved (validation failed)");
-
-	        if (!validation.ok) process.exitCode = 1;
-
-	        const expiry = tokenExpiry(saved);
-	        if (opts.json) {
-	          printJson(ok({ tokenRedacted: redactToken(saved), validation, expiry }));
-	          return;
-	        }
-
-	        // Keep stdout quiet; print user guidance to stderr.
-	        // eslint-disable-next-line no-console
-	        console.error(`Saved Plaud token ${redactToken(saved)} to ~/.config/plaud/config.json (mode 0600). It ${describeExpiry(expiry)}.`);
-	        // eslint-disable-next-line no-console
-	        console.error("Next: `plaud doctor`, or `plaud auth push <host>` to copy it to another machine.");
+          cred = await credentialFromInput(input);
         } catch (err: any) {
-          process.exitCode = 1;
-          if (opts.json) {
-            printJson(fail(makeError(err)));
+          if (err?.code === "VALIDATION") return failAuth(opts.json, "VALIDATION", err.message, 2);
+          const e = makeError(err);
+          if (e.code === "AUTH_INVALID") return failAuth(opts.json, "AUTH_INVALID", `Plaud wouldn't renew with that refresh token (${e.message}). Nothing was saved.`, 1);
+          return failAuth(opts.json, e.code, `Couldn't reach Plaud to use that refresh token (${e.message}). Nothing was saved; try again.`, 1, undefined, true);
+        }
+        via = cred.refreshToken ? "refresh-token" : "token";
+        if (!cred.refreshToken && opts.verify) {
+          try {
+            await getMe({ token: cred.authToken });
+          } catch (err: any) {
+            const e = makeError(err);
+            if (e.code === "AUTH_INVALID") return failAuth(opts.json, "AUTH_INVALID", `Plaud rejects that token (${e.message}). Nothing was saved.`, 1);
+            return failAuth(opts.json, e.code, `Couldn't check the token with Plaud (${e.message}). Nothing was saved; try again, or pass --no-verify.`, 1, undefined, true);
+          }
+        }
+      } else if (opts.har) {
+        try {
+          cred = { authToken: await importTokenFromHar(opts.har) };
+        } catch (err: any) {
+          return failAuth(opts.json, "VALIDATION", err?.message || String(err), 2);
+        }
+        via = "har";
+      } else {
+        const existing = await resolveAuthToken();
+        if (existing && !opts.force) {
+          const existingValidation = await validateToken(existing);
+          if (existingValidation.ok) {
+            const { cred: saved } = await currentCredential();
+            const expiry = saved ? credentialExpiry(saved) : tokenExpiry(existing);
+            const msg = `Already signed in (${saved ? describeCredential(saved, expiry) : describeExpiry(expiry)}). Use --force to sign in again.`;
+            if (opts.json) printJson(ok({ alreadyLoggedIn: true, message: msg, tokenRedacted: redactToken(existing), expiry }));
+            else {
+              // eslint-disable-next-line no-console
+              console.log(msg);
+            }
             return;
           }
-          throw err;
         }
-      }),
-  )
-  .addCommand(
-    new Command("set")
-      .description("Store token in ~/.config/plaud/config.json")
-      .option("--stdin", "Read token from stdin")
-      .option("--json", "Print JSON")
-      .action(async (opts: { stdin?: boolean; json?: boolean }) => {
-	        if (!opts.stdin) {
-	          const msg = "Provide the token via stdin: `plaud auth set --stdin` (then paste token and Ctrl-D).";
-	          if (opts.json) {
-	            printJson(fail(makeError(null, { code: "VALIDATION", message: msg })));
-	          } else {
-	            // eslint-disable-next-line no-console
-	            console.error(msg);
-	          }
-	          process.exitCode = 2;
-	          return;
-	        }
+        const status = opts.json ? null : createStatusRenderer();
+        status?.start("Waiting for sign-in");
+        try {
+          const capture = await captureSessionFromBrowser({
+            url: opts.url,
+            timeoutMs: Math.max(10_000, Number(opts.timeoutMs || 180000)),
+            channel: opts.channel,
+            headless: !!opts.headless,
+            onStatus: (s) => status?.update(s),
+          });
+          status?.done("Signed in");
+          cred = capture.credential;
+          via = capture.via;
+        } catch (err: any) {
+          status?.done();
+          return failAuth(opts.json, "LOGIN_FAILED", err?.message || String(err), 1);
+        }
+      }
 
-	        if (process.stdin.isTTY && !opts.json) {
-	          // eslint-disable-next-line no-console
-	          console.error("Paste Plaud token, then press Ctrl-D to submit.");
-	        }
-	        const token = (await readStdin()).trim();
+      const keep = await shouldKeepSavedCredential(cred);
+      if (keep.keep) {
+        return failAuth(
+          opts.json,
+          "EXISTING_TOKEN_LONGER",
+          `Kept the saved token: it ${describeExpiry(keep.currentExpiry)}, longer than this one (${describeExpiry(keep.newExpiry)})${keep.checked ? "" : ", and Plaud couldn't be reached to check it"}. To replace it anyway, run \`plaud auth logout\` first.`,
+          2,
+          { currentExpiry: keep.currentExpiry, newExpiry: keep.newExpiry },
+        );
+      }
 
-        if (!token || !token.replace(/^bearer\s+/i, "").startsWith("eyJ")) {
-          const msg = "Invalid token. Provide the JWT starting with `eyJ`.";
-          if (opts.json) {
-            printJson(fail(makeError(null, { code: "VALIDATION", message: msg })));
-          } else {
-            // eslint-disable-next-line no-console
-            console.error(msg);
-          }
-          process.exitCode = 2;
+      const saved = await saveCredential(cred);
+      const expiry = credentialExpiry(saved);
+      // --with-token was already checked (or the user said --no-verify); a refresh token was checked by renewing it.
+      const validation = via === "token" || via === "refresh-token" ? null : await validateToken(saved.authToken);
+      if (validation && !validation.ok) process.exitCode = 1;
+      if (opts.json) {
+        printJson(ok({ saved: true, via, renewable: !!saved.refreshToken, tokenRedacted: redactToken(saved.authToken), expiry, validation }));
+        return;
+      }
+      // eslint-disable-next-line no-console
+      console.error(`${describeSaved(saved, via)}${validation && !validation.ok ? ` But Plaud rejects it: ${validation.reason}.` : ""}`);
+      if (saved.refreshToken) {
+        // eslint-disable-next-line no-console
+        console.error(`Another machine can use it too: \`${COPY_HINT}\`.`);
+      }
+    },
+  );
+
+authCmd
+  .command("logout")
+  .description("Remove the saved token from this machine")
+  .option("--json", "Print JSON")
+  .action(async (opts: { json?: boolean }) => {
+    const hadToken = !!(await readConfig())?.authToken;
+    await clearConfig();
+    const envNote = process.env.PLAUD_AUTH_TOKEN ? " PLAUD_AUTH_TOKEN is still set in this shell." : "";
+    if (opts.json) printJson(ok({ cleared: true, hadToken, envTokenSet: !!process.env.PLAUD_AUTH_TOKEN }));
+    else {
+      // eslint-disable-next-line no-console
+      console.log(`${hadToken ? "Signed out: removed the saved token." : "No saved token."}${envNote}`);
+    }
+  });
+
+authCmd
+  .command("status")
+  .description("Show who is signed in, where the token comes from, and when access ends")
+  .option("--json", "Print JSON")
+  .action(async (opts: { json?: boolean }) => runAuthStatus({ json: opts.json }));
+
+authCmd
+  .command("token")
+  .description("Print the current token, for piping into another command (renews it first if needed)")
+  .option("--refresh-token", `Print the refresh token instead, to sign in another machine: ${COPY_HINT}`)
+  .action(async (opts: { refreshToken?: boolean }) => {
+    if (opts.refreshToken) {
+      const cfg = await readConfig();
+      if (!cfg?.refreshToken) {
+        return failAuth(
+          false,
+          "NO_REFRESH_TOKEN",
+          cfg?.authToken
+            ? "The saved token doesn't renew, so there's no refresh token. Copy it instead: plaud auth token | ssh <host> plaud auth login --with-token"
+            : "Not signed in. Run `plaud auth login`.",
+          2,
+        );
+      }
+      process.stdout.write(`${cfg.refreshToken}\n`);
+      return;
+    }
+    const token = await resolveAuthToken();
+    if (!token) return failAuth(false, "AUTH_MISSING", "Not signed in. Run `plaud auth login`.", 2);
+    process.stdout.write(`${token}\n`);
+  });
+
+authCmd
+  .command("refresh")
+  .description("Renew the 24-hour token now (normally automatic)")
+  .option("--json", "Print JSON")
+  .action(async (opts: { json?: boolean }) => {
+    const cfg = await readConfig();
+    if (!cfg?.refreshToken) {
+      const msg = cfg?.authToken
+        ? `Nothing to renew: the saved token is a fixed one (it ${describeExpiry(tokenExpiry(cfg.authToken))}).`
+        : "Not signed in. Run `plaud auth login`.";
+      return failAuth(opts.json, cfg?.authToken ? "NO_REFRESH_TOKEN" : "AUTH_MISSING", msg, 2);
+    }
+    try {
+      const next = await renewSavedSession();
+      const cred: SavedCredential = next;
+      const expiry = credentialExpiry(cred);
+      const accessExpiresAt = tokenExpiry(next.authToken).expiresAt;
+      if (opts.json) printJson(ok({ renewed: true, tokenRedacted: redactToken(next.authToken), accessExpiresAt, expiry }));
+      else {
+        // eslint-disable-next-line no-console
+        console.error(`Renewed: the current token lasts until ${String(accessExpiresAt).slice(0, 16).replace("T", " ")} UTC, and the session ${describeCredential(cred, expiry)}.`);
+      }
+    } catch (err: any) {
+      const e = makeError(err);
+      if (e.code === "AUTH_INVALID") {
+        return failAuth(opts.json, "AUTH_INVALID", `Plaud refused to renew the session (${e.message}); it has probably ended. Run \`plaud auth login\`.`, 1);
+      }
+      return failAuth(opts.json, e.code, `Couldn't reach Plaud to renew (${e.message}). Try again.`, 1, undefined, true);
+    }
+  });
+
+// ---- old names, kept working (hidden) ----
+
+authCmd.addCommand(
+  new Command("show")
+    .description("Deprecated: use `plaud auth status`")
+    .option("--json", "Print JSON")
+    .action(async (opts: { json?: boolean }) => {
+      deprecated("show", "plaud auth status");
+      await runAuthStatus({ json: opts.json, offline: true });
+    }),
+  { hidden: true },
+);
+
+authCmd.addCommand(
+  new Command("set")
+    .description("Deprecated: use `plaud auth login --with-token`")
+    .option("--stdin", "Read token from stdin")
+    .option("--json", "Print JSON")
+    .action(async (opts: { stdin?: boolean; json?: boolean }) => {
+      deprecated("set", "plaud auth login --with-token");
+      if (!opts.stdin) return failAuth(opts.json, "VALIDATION", "Provide the token via stdin: `plaud auth login --with-token` (then paste the token and press Ctrl-D).", 2);
+      if (process.stdin.isTTY && !opts.json) {
+        // eslint-disable-next-line no-console
+        console.error("Paste the token, then press Ctrl-D.");
+      }
+      // Unlike `login --with-token`, `set` saves without the longer-token check (as it always has);
+      // `auth push --force` relies on that.
+      let cred: SavedCredential;
+      try {
+        cred = await credentialFromInput((await readStdin()).trim());
+      } catch (err: any) {
+        if (err?.code === "VALIDATION") return failAuth(opts.json, "VALIDATION", err.message, 2);
+        const e = makeError(err);
+        return failAuth(opts.json, e.code, `Couldn't use that refresh token (${e.message}). Nothing was saved.`, 1, undefined, e.code !== "AUTH_INVALID");
+      }
+      const saved = await saveCredential(cred);
+      const expiry = credentialExpiry(saved);
+      if (opts.json) printJson(ok({ saved: true, renewable: !!saved.refreshToken, tokenRedacted: redactToken(saved.authToken), expiry }));
+      else {
+        // eslint-disable-next-line no-console
+        console.error(describeSaved(saved, "token"));
+      }
+    }),
+  { hidden: true },
+);
+
+authCmd.addCommand(
+  new Command("import-har")
+    .description("Deprecated: use `plaud auth login --har <path>`")
+    .argument("<path>", "Path to HAR file (may include Authorization headers)")
+    .option("--json", "Print JSON")
+    .action(async (harPath: string, opts: { json?: boolean }) => {
+      deprecated("import-har", "plaud auth login --har <path>");
+      try {
+        const token = await importTokenFromHar(harPath);
+        await saveToken(token);
+        if (opts.json) printJson(ok({ imported: true, tokenRedacted: redactToken(token) }));
+        else {
+          // eslint-disable-next-line no-console
+          console.error(`Imported token: ${redactToken(token)}`);
+        }
+      } catch (err: any) {
+        const msg = err?.message || String(err);
+        const likelyUserIssue = msg.includes("No bearer token") || msg.includes("Invalid HAR") || msg.includes("missing log.entries");
+        process.exitCode = likelyUserIssue ? 2 : 1;
+        if (opts.json) {
+          printJson(fail(makeError(err)));
           return;
         }
+        throw err;
+      }
+    }),
+  { hidden: true },
+);
 
-	        const saved = await saveToken(token);
-	        const expiry = tokenExpiry(saved);
-	        if (opts.json) {
-	          printJson(ok({ saved: true, tokenRedacted: redactToken(saved), expiry }));
-	        } else {
-	          // eslint-disable-next-line no-console
-	          console.error(`Saved token: ${redactToken(saved)}. It ${describeExpiry(expiry)}.`);
-	        }
-	      }),
-	  )
-  .addCommand(
-    new Command("push")
-      .description("Copy this machine's token to another machine over ssh (into its `plaud auth set --stdin`)")
-      .argument("<host>", "ssh host alias or user@host")
-      .option("--remote-bin <path>", "plaud on the remote; a path puts its folder (and nvm's node) on PATH", "plaud")
-      .option("--force", "Replace a remote token that expires later than this one", false)
-      .option("--no-verify", "Skip running `plaud doctor` on the remote afterwards")
-      .option("--json", "Print JSON")
-      .action(async (host: string, opts: { remoteBin: string; force?: boolean; verify: boolean; json?: boolean }) => {
-        const failWith = (code: string, message: string, exitCode: number, meta?: Record<string, unknown>, retryable = false) => {
-          process.exitCode = exitCode;
-          if (opts.json) printJson(fail({ ...makeError(null, { code, message }), retryable }, meta));
-          else {
-            // eslint-disable-next-line no-console
-            console.error(message);
-          }
-        };
-        const sshMeta = (r: SshResult) => ({ sshExitCode: r.code, timedOut: r.timedOut, stderr: r.stderr.split("\n").filter(Boolean).pop() || null });
+authCmd.addCommand(
+  new Command("clear")
+    .description("Deprecated: use `plaud auth logout`")
+    .option("--json", "Print JSON")
+    .action(async (opts: { json?: boolean }) => {
+      deprecated("clear", "plaud auth logout");
+      await clearConfig();
+      if (opts.json) printJson(ok({ cleared: true }));
+      else {
+        // eslint-disable-next-line no-console
+        console.log("Cleared stored token.");
+      }
+    }),
+  { hidden: true },
+);
 
-        try {
-          validatePushTarget(host, opts.remoteBin);
-        } catch (err: any) {
-          if (err instanceof PushInputError) return failWith("VALIDATION", err.message, 2);
-          throw err;
+authCmd.addCommand(
+  new Command("push")
+    .description(`Deprecated: use \`${COPY_HINT}\``)
+    .argument("<host>", "ssh host alias or user@host")
+    .option("--remote-bin <path>", "plaud on the remote; a path puts its folder (and nvm's node) on PATH", "plaud")
+    .option("--force", "Replace a remote token that expires later than this one", false)
+    .option("--no-verify", "Skip running `plaud doctor` on the remote afterwards")
+    .option("--json", "Print JSON")
+    .action(async (host: string, opts: { remoteBin: string; force?: boolean; verify: boolean; json?: boolean }) => {
+      deprecated("push", COPY_HINT);
+      const failWith = (code: string, message: string, exitCode: number, meta?: Record<string, unknown>, retryable = false) =>
+        failAuth(opts.json, code, message, exitCode, meta, retryable);
+      const sshMeta = (r: SshResult) => ({ sshExitCode: r.code, timedOut: r.timedOut, stderr: r.stderr.split("\n").filter(Boolean).pop() || null });
+
+      try {
+        validatePushTarget(host, opts.remoteBin);
+      } catch (err: any) {
+        if (err instanceof PushInputError) return failWith("VALIDATION", err.message, 2);
+        throw err;
+      }
+      const meta = { host, remoteBin: opts.remoteBin };
+
+      const token = await resolveAuthToken();
+      if (!token) return failWith("AUTH_MISSING", "No local token to push. Run `plaud auth login` first.", 2);
+      const { cred } = await currentCredential();
+      const local: SavedCredential = cred ?? { authToken: token };
+      // push predates renewable sessions, and an older remote would save a refresh token as a
+      // plain token and lose its working one. It only copies fixed tokens.
+      if (local.refreshToken) {
+        return failWith("VALIDATION", `push only copies fixed tokens. For this renewable session run: ${COPY_HINT.replace("<host>", host)}`, 2);
+      }
+      const expiry = credentialExpiry(local);
+      if (expiry.expired) {
+        return failWith("AUTH_EXPIRED", `Local token ${describeExpiry(expiry)}. Run \`plaud auth login --force\` first.`, 2, { expiry });
+      }
+      // Don't replace a working remote token with one the API rejects. A network error or 5xx
+      // says nothing about the token, so it stops the push without sending anyone to log in.
+      try {
+        await getMe({ token });
+      } catch (err: any) {
+        const e = makeError(err);
+        if (e.code === "AUTH_INVALID") {
+          return failWith("AUTH_INVALID", `Plaud rejects the local token (${e.message}). Run \`plaud auth login --force\` first.`, 1, { expiry });
         }
-        const meta = { host, remoteBin: opts.remoteBin };
+        return failWith(e.code, `Couldn't check the local token with Plaud (${e.message}). Nothing was pushed; try again.`, 1, { expiry }, true);
+      }
 
-        const token = await resolveAuthToken();
-        if (!token) return failWith("AUTH_MISSING", "No local token to push. Run `plaud auth login` first.", 2);
-        const expiry = tokenExpiry(token);
-        if (expiry.expired) {
-          return failWith("AUTH_EXPIRED", `Local token ${describeExpiry(expiry)}. Run \`plaud auth login --force\` first.`, 2, { expiry });
-        }
-        // Don't replace a working remote token with one the API rejects. A network error or 5xx
-        // says nothing about the token, so it stops the push without sending anyone to log in.
-        try {
-          await getMe({ token });
-        } catch (err: any) {
-          const e = makeError(err);
-          if (e.code === "AUTH_INVALID") {
-            return failWith("AUTH_INVALID", `Plaud rejects the local token (${e.message}). Run \`plaud auth login --force\` first.`, 1, { expiry });
-          }
-          return failWith(e.code, `Couldn't check the local token with Plaud (${e.message}). Nothing was pushed; try again.`, 1, { expiry }, true);
-        }
+      // What does the remote have now? Refuse to swap a longer-lived token for this one.
+      const before = await runSsh({ host, command: remoteCommand(opts.remoteBin, "auth show --json") });
+      const beforeJson = parseJsonOutput(before.stdout);
+      if (!beforeJson) {
+        return failWith(before.timedOut ? "REMOTE_TIMEOUT" : "REMOTE_FAILED", `${describeSshFailure(before, opts.remoteBin)}. Nothing was pushed.`, 1, {
+          ...meta,
+          ...sshMeta(before),
+        }, before.timedOut || before.code === 255);
+      }
+      const remoteBefore = {
+        hasToken: !!beforeJson?.data?.hasToken,
+        source: (beforeJson?.data?.source as string) ?? null,
+        expiresAt: (beforeJson?.data?.expiry?.expiresAt as string) ?? null,
+      };
+      if (remoteBefore.expiresAt && expiry.expiresAt && Date.parse(remoteBefore.expiresAt) > Date.parse(expiry.expiresAt) && !opts.force) {
+        return failWith(
+          "REMOTE_NEWER",
+          `${host} has a token that lasts longer (until ${remoteBefore.expiresAt.slice(0, 10)}) than this one (${expiry.expiresAt.slice(0, 10)}). Nothing was pushed. Pass --force to replace it anyway.`,
+          2,
+          { ...meta, expiry, remoteBefore },
+        );
+      }
 
-        // What does the remote have now? Refuse to swap a longer-lived token for this one.
-        const before = await runSsh({ host, command: remoteCommand(opts.remoteBin, "auth show --json") });
-        const beforeJson = parseJsonOutput(before.stdout);
-        if (!beforeJson) {
-          return failWith(before.timedOut ? "REMOTE_TIMEOUT" : "REMOTE_FAILED", `${describeSshFailure(before, opts.remoteBin)}. Nothing was pushed.`, 1, {
+      const setResult = await runSsh({ host, command: remoteCommand(opts.remoteBin, "auth set --stdin --json"), input: `${token}\n` });
+      const setJson = parseJsonOutput(setResult.stdout);
+      if (setResult.code !== 0 || !setJson?.ok) {
+        if (setResult.timedOut) {
+          return failWith("REMOTE_TIMEOUT", `ssh timed out while saving; whether ${host} has the new token is unknown. Run \`plaud auth push\` again.`, 1, {
             ...meta,
-            ...sshMeta(before),
-          }, before.timedOut || before.code === 255);
+            ...sshMeta(setResult),
+          }, true);
         }
-        const remoteBefore = {
-          hasToken: !!beforeJson?.data?.hasToken,
-          source: (beforeJson?.data?.source as string) ?? null,
-          expiresAt: (beforeJson?.data?.expiry?.expiresAt as string) ?? null,
+        const message = setJson?.error?.message
+          ? `${host} refused the token: ${setJson.error.message}`
+          : describeSshFailure(setResult, opts.remoteBin);
+        return failWith("REMOTE_FAILED", message, 1, { ...meta, ...sshMeta(setResult) });
+      }
+      let remoteDoctor: { ok: boolean; checks: unknown[]; expiresAt: string | null; sameToken: boolean | null } | null = null;
+      if (opts.verify) {
+        const doctorResult = await runSsh({ host, command: remoteCommand(opts.remoteBin, "doctor --json") });
+        const doctorJson = parseJsonOutput(doctorResult.stdout);
+        const checks = doctorJson?.data?.checks ?? doctorJson?.meta?.checks ?? [];
+        // Older remote versions don't report expiry; then we can't tell which token doctor used.
+        const remoteExpiresAt = (doctorJson?.data?.expiry?.expiresAt ?? doctorJson?.meta?.expiry?.expiresAt ?? null) as string | null;
+        remoteDoctor = {
+          ok: !!doctorJson?.ok,
+          checks: Array.isArray(checks) ? checks : [],
+          expiresAt: remoteExpiresAt,
+          sameToken: remoteExpiresAt && expiry.expiresAt ? remoteExpiresAt === expiry.expiresAt : null,
         };
-        if (remoteBefore.expiresAt && expiry.expiresAt && Date.parse(remoteBefore.expiresAt) > Date.parse(expiry.expiresAt) && !opts.force) {
+        if (!doctorJson) {
+          return failWith("REMOTE_CHECK_FAILED", `Token saved on ${host}, but running \`plaud doctor\` there failed: ${describeSshFailure(doctorResult, opts.remoteBin)}.`, 1, {
+            ...meta,
+            ...sshMeta(doctorResult),
+          }, doctorResult.timedOut || doctorResult.code === 255);
+        }
+        if (remoteDoctor.sameToken === false) {
           return failWith(
-            "REMOTE_NEWER",
-            `${host} has a token that lasts longer (until ${remoteBefore.expiresAt.slice(0, 10)}) than this one (${expiry.expiresAt.slice(0, 10)}). Nothing was pushed. Pass --force to replace it anyway.`,
-            2,
-            { ...meta, expiry, remoteBefore },
+            "REMOTE_CHECK_FAILED",
+            `Token saved on ${host}, but plaud there still uses another token (expires ${String(remoteExpiresAt).slice(0, 10)}). Is PLAUD_AUTH_TOKEN set there?`,
+            1,
+            { ...meta, remoteDoctor },
           );
         }
+        if (!remoteDoctor.ok) {
+          return failWith("REMOTE_CHECK_FAILED", `Token saved on ${host}, but \`plaud doctor\` there failed.`, 1, { ...meta, remoteDoctor });
+        }
+      }
 
-        const setResult = await runSsh({ host, command: remoteCommand(opts.remoteBin, "auth set --stdin --json"), input: `${token}\n` });
-        const setJson = parseJsonOutput(setResult.stdout);
-        if (setResult.code !== 0 || !setJson?.ok) {
-          if (setResult.timedOut) {
-            return failWith("REMOTE_TIMEOUT", `ssh timed out while saving; whether ${host} has the new token is unknown. Run \`plaud auth push\` again.`, 1, {
-              ...meta,
-              ...sshMeta(setResult),
-            }, true);
-          }
-          const message = setJson?.error?.message
-            ? `${host} refused the token: ${setJson.error.message}`
-            : describeSshFailure(setResult, opts.remoteBin);
-          return failWith("REMOTE_FAILED", message, 1, { ...meta, ...sshMeta(setResult) });
-        }
-
-        let remoteDoctor: { ok: boolean; checks: unknown[]; expiresAt: string | null; sameToken: boolean | null } | null = null;
-        if (opts.verify) {
-          const doctorResult = await runSsh({ host, command: remoteCommand(opts.remoteBin, "doctor --json") });
-          const doctorJson = parseJsonOutput(doctorResult.stdout);
-          const checks = doctorJson?.data?.checks ?? doctorJson?.meta?.checks ?? [];
-          // Older remote versions don't report expiry; then we can't tell which token doctor used.
-          const remoteExpiresAt = (doctorJson?.data?.expiry?.expiresAt ?? doctorJson?.meta?.expiry?.expiresAt ?? null) as string | null;
-          remoteDoctor = {
-            ok: !!doctorJson?.ok,
-            checks: Array.isArray(checks) ? checks : [],
-            expiresAt: remoteExpiresAt,
-            sameToken: remoteExpiresAt && expiry.expiresAt ? remoteExpiresAt === expiry.expiresAt : null,
-          };
-          if (!doctorJson) {
-            return failWith("REMOTE_CHECK_FAILED", `Token saved on ${host}, but running \`plaud doctor\` there failed: ${describeSshFailure(doctorResult, opts.remoteBin)}.`, 1, {
-              ...meta,
-              ...sshMeta(doctorResult),
-            }, doctorResult.timedOut || doctorResult.code === 255);
-          }
-          if (remoteDoctor.sameToken === false) {
-            return failWith(
-              "REMOTE_CHECK_FAILED",
-              `Token saved on ${host}, but plaud there still uses another token (expires ${String(remoteExpiresAt).slice(0, 10)}). Is PLAUD_AUTH_TOKEN set there?`,
-              1,
-              { ...meta, remoteDoctor },
-            );
-          }
-          if (!remoteDoctor.ok) {
-            return failWith("REMOTE_CHECK_FAILED", `Token saved on ${host}, but \`plaud doctor\` there failed.`, 1, { ...meta, remoteDoctor });
-          }
-        }
-
-        const data = { ...meta, pushed: true, tokenRedacted: redactToken(token), expiry, remoteBefore, remoteDoctor };
-        if (opts.json) printJson(ok(data));
-        else {
-          const confirm = !remoteDoctor
-            ? ""
-            : remoteDoctor.sameToken
-              ? ", and plaud doctor there passes with it"
-              : ", and plaud doctor there passes (its version can't confirm which token it used)";
-          // eslint-disable-next-line no-console
-          console.error(`Pushed token ${redactToken(token)} to ${host}${confirm}. It ${describeExpiry(expiry)}.`);
-        }
-      }),
-  )
-  .addCommand(
-    new Command("import-har")
-      .description("Extract a bearer token from a Plaud HAR file and store it")
-      .argument("<path>", "Path to HAR file (may include Authorization headers)")
-      .option("--json", "Print JSON")
-      .action(async (harPath: string, opts: { json?: boolean }) => {
-        try {
-          const token = await importTokenFromHar(harPath);
-          await saveToken(token);
-	          if (opts.json) {
-	            printJson(ok({ imported: true, tokenRedacted: redactToken(token) }));
-	          } else {
-	            // eslint-disable-next-line no-console
-	            console.error(`Imported token: ${redactToken(token)}`);
-	          }
-	        } catch (err: any) {
-          const msg = err?.message || String(err);
-          const likelyUserIssue =
-            msg.includes("No bearer token") || msg.includes("Invalid HAR") || msg.includes("missing log.entries");
-          process.exitCode = likelyUserIssue ? 2 : 1;
-          if (opts.json) {
-            printJson(fail(makeError(err)));
-            return;
-          }
-          throw err;
-        }
-      }),
-  )
-  .addCommand(
-    new Command("clear")
-      .description("Remove stored token")
-      .option("--json", "Print JSON")
-      .action(async (opts: { json?: boolean }) => {
-        await clearConfig();
-        if (opts.json) {
-          printJson(ok({ cleared: true }));
-        } else {
-          // eslint-disable-next-line no-console
-          console.log("Cleared stored token.");
-        }
-      }),
-  );
+      const data = { ...meta, pushed: true, tokenRedacted: redactToken(token), expiry, remoteBefore, remoteDoctor };
+      if (opts.json) printJson(ok(data));
+      else {
+        const confirm = !remoteDoctor
+          ? ""
+          : remoteDoctor.sameToken
+            ? ", and plaud doctor there passes with it"
+            : ", and plaud doctor there passes (its version can't confirm which token it used)";
+        // eslint-disable-next-line no-console
+        console.error(`Pushed token ${redactToken(token)} to ${host}${confirm}. It ${describeExpiry(expiry)}.`);
+      }
+    }),
+  { hidden: true },
+);
 
 const filesCmd = program.command("files").alias("recordings").description("Manage Plaud files");
 
@@ -2421,10 +2584,10 @@ program
 program
   .command("doctor")
   .description("Run basic checks for auth and API access")
-  .option("--warn-days <n>", "Warn when the token expires within this many days (0 = never warn)", (v) => Number(v), DEFAULT_EXPIRY_WARN_DAYS)
+  .option("--warn-days <n>", "Warn when access ends within this many days (default 7 for a renewable session, 14 for a fixed token; 0 = never)", (v) => Number(v))
   .option("--json", "Print JSON")
-  .action(async (opts: { json?: boolean; warnDays: number }) => {
-    if (!Number.isFinite(opts.warnDays) || opts.warnDays < 0) {
+  .action(async (opts: { json?: boolean; warnDays?: number }) => {
+    if (opts.warnDays !== undefined && (!Number.isFinite(opts.warnDays) || opts.warnDays < 0)) {
       const out = fail(makeError(null, { code: "VALIDATION", message: "--warn-days must be a number of days, 0 or more." }));
       // eslint-disable-next-line no-console
       console.log(opts.json ? JSON.stringify(out, null, 2) : out.error.message);
@@ -2443,16 +2606,24 @@ program
       return;
     }
 
-    // Web tokens can't refresh, so expiry is the one failure worth seeing coming.
-    // Expired fails the check; close to expiry passes with a warning.
-    const expiry = tokenExpiry(token, { warnDays: opts.warnDays });
+    // Access ends on a known date: a fixed token's `exp`, or a renewable session's refresh-token `exp`
+    // (renewing never moves it). That's the one failure worth seeing coming.
+    // Ended fails the check; close to the end passes with a warning.
+    // Read after resolveAuthToken, which may have just renewed the saved 24-hour token.
+    const cred: SavedCredential = (await currentCredential()).cred ?? { authToken: token };
+    const renewable = !!cred.refreshToken;
+    const expiry = credentialExpiry(cred, { warnDays: opts.warnDays });
     const expiryCheck: { name: string; ok: boolean; detail: string; warning?: string } = {
       name: "token.expiry",
       ok: expiry.expired !== true,
-      detail: describeExpiry(expiry),
+      detail: describeCredential(cred, expiry),
     };
+    const renewHint = renewable
+      ? `Run \`plaud auth login --force\` to start a new session, then \`${COPY_HINT}\` for any other machine using it.`
+      : "Run `plaud auth login --force`, then copy it to any other machine using it.";
     if (expiry.expiresSoon) {
-      expiryCheck.warning = `Token ${describeExpiry(expiry)}. Run \`plaud auth login --force\`, then \`plaud auth push <host>\` for any other machine using it.`;
+      // describeExpiry: "expires 2027-03-10 (5 days left)"
+      expiryCheck.warning = `${renewable ? "Session ends" : "Token expires"} ${describeExpiry(expiry).replace(/^expires /, "")}. ${renewHint}`;
     }
     checks.push(expiryCheck);
 
@@ -2469,12 +2640,13 @@ program
 
     const allOk = checks.every((c) => c.ok);
     const out = allOk
-      ? ok({ checks, expiry })
-      : fail(makeError(null, { code: "CHECK_FAILED", message: "One or more checks failed" }), { checks, expiry });
+      ? ok({ checks, expiry, renewable })
+      : fail(makeError(null, { code: "CHECK_FAILED", message: "One or more checks failed" }), { checks, expiry, renewable });
+    const lifetime = `${renewable ? "Session" : "Token"} ${describeCredential(cred, expiry)}`;
     const human = allOk
       ? expiry.expiresSoon
-        ? `OK, but the token ${describeExpiry(expiry)}. Run \`plaud auth login --force\`.`
-        : `OK. Token ${describeExpiry(expiry)}.`
+        ? `OK, but: ${lifetime}. ${renewHint}`
+        : `OK. ${lifetime}.`
       : `Some checks failed: ${checks
           .filter((c) => !c.ok)
           .map((c) => `${c.name}${c.detail ? ` (${c.detail})` : ""}`)

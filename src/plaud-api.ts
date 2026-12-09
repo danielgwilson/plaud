@@ -1,4 +1,5 @@
-import { readConfig } from "./config.js";
+import { readConfig, writeConfig } from "./config.js";
+import { tokenExpiry, workspaceIdOf } from "./token-info.js";
 
 const BASE_URL = "https://api.plaud.ai";
 const BROWSER_USER_AGENT =
@@ -16,13 +17,83 @@ function cleanToken(token: string): string {
     .replace(/^bearer\s+/i, "");
 }
 
+// The token every API call sends: PLAUD_AUTH_TOKEN if set, else the saved one.
+// A saved renewable session gets its 24-hour token renewed here when it is close to running out.
 export async function resolveAuthToken(): Promise<string> {
   if (process.env.PLAUD_AUTH_TOKEN) return cleanToken(process.env.PLAUD_AUTH_TOKEN);
+  return await resolveSavedToken();
+}
 
+// Renew this long before the 24-hour token runs out, so a long command doesn't lose it midway.
+const RENEW_MARGIN_MS = 10 * 60_000;
+let renewFailureShown = false;
+
+export async function resolveSavedToken(): Promise<string> {
   const config = await readConfig();
-  if (config?.authToken) return cleanToken(config.authToken);
+  if (!config?.authToken) return "";
+  const token = cleanToken(config.authToken);
+  if (!config.refreshToken) return token;
 
-  return "";
+  const exp = tokenExpiry(token).expiresAt;
+  if (exp && Date.parse(exp) - Date.now() > RENEW_MARGIN_MS) return token;
+  // Session over: renewing can't work. The API call fails, and `plaud doctor` says why.
+  if (tokenExpiry(config.refreshToken).expired) return token;
+
+  try {
+    return (await renewSavedSession()).authToken;
+  } catch (err: any) {
+    if (!renewFailureShown) {
+      renewFailureShown = true;
+      process.stderr.write(`plaud: couldn't renew the saved session (${err?.message || err}). Using the current token.\n`);
+    }
+    return token;
+  }
+}
+
+// Ask Plaud for a fresh 24-hour token with the saved refresh token, and save what comes back.
+export async function renewSavedSession(): Promise<{ authToken: string; refreshToken: string; workspaceId: string }> {
+  const config = await readConfig();
+  if (!config?.refreshToken) throw new Error("The saved sign-in can't renew (no refresh token). Run `plaud auth login`.");
+  const next = await refreshWorkspaceToken({ refreshToken: config.refreshToken, workspaceId: config.workspaceId });
+  await writeConfig({ ...config, ...next });
+  return next;
+}
+
+// POST /user-app/auth/workspace/refresh/<workspaceId> with the refresh token as the bearer.
+// Within the 24-hour token's life Plaud returns the same token; the refresh token's end date
+// never moves, so a session lasts until that date however often it's renewed.
+export async function refreshWorkspaceToken({
+  refreshToken,
+  workspaceId,
+}: {
+  refreshToken: string;
+  workspaceId?: string;
+}): Promise<{ authToken: string; refreshToken: string; workspaceId: string }> {
+  const wid = workspaceId || workspaceIdOf(refreshToken);
+  if (!wid) throw new Error("The refresh token has no workspace id");
+  const res = await plaudRequest({
+    token: refreshToken,
+    endpoint: `/user-app/auth/workspace/refresh/${encodeURIComponent(wid)}`,
+    method: "POST",
+    body: {},
+    timeoutMs: 15_000,
+    retries: 2,
+    // Spelled the way the web app sends it.
+    headers: { authorization: `Bearer ${cleanToken(refreshToken)}` },
+  });
+  const data = res?.data;
+  const authToken = data?.workspace_token ?? data?.access_token;
+  if (res?.status !== 0 || typeof authToken !== "string" || !authToken) {
+    const error = new Error(`Plaud refused to renew the session${res?.msg ? ` (${res.msg})` : ""}`) as PlaudApiError;
+    error.status = 401;
+    error.data = { status: res?.status ?? null, msg: res?.msg ?? null };
+    throw error;
+  }
+  return {
+    authToken: cleanToken(authToken),
+    refreshToken: typeof data.refresh_token === "string" && data.refresh_token ? cleanToken(data.refresh_token) : refreshToken,
+    workspaceId: typeof data.workspace_id === "string" && data.workspace_id ? data.workspace_id : wid,
+  };
 }
 
 async function readJsonOrThrow(response: Response): Promise<any> {
@@ -121,7 +192,7 @@ function parseFileListResponse(listResponse: any): any[] {
   if (!listResponse || typeof listResponse !== "object") return [];
 
   if (listResponse.detail && String(listResponse.detail).toLowerCase().includes("token")) {
-    throw new Error("Auth token expired/invalid. Re-run `plaud auth set`.");
+    throw new Error("Auth token expired/invalid. Run `plaud auth login`.");
   }
 
   if (listResponse.status !== undefined && listResponse.status !== 0) {

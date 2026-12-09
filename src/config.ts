@@ -3,7 +3,11 @@ import os from "node:os";
 import path from "node:path";
 
 export type PlaudConfig = {
+  // What API calls send: an older ~300-day user token, or a 24-hour workspace token.
   authToken?: string;
+  // Present for renewable sessions: renews authToken until the session ends (~30 days after sign-in).
+  refreshToken?: string;
+  workspaceId?: string;
 };
 
 function getConfigDir(): string {
@@ -30,12 +34,16 @@ export async function writeConfig(config: PlaudConfig): Promise<void> {
   const configPath = getConfigPath();
   await fs.mkdir(path.dirname(configPath), { recursive: true });
   const json = JSON.stringify(config, null, 2);
-  await fs.writeFile(configPath, json, { mode: 0o600 });
-  // Ensure correct perms even if the file already existed with looser permissions.
+  // Write a private temp file and rename it over the config, so a reader (or a second
+  // command renewing the token at the same moment) never sees a half-written file.
+  const tmp = `${configPath}.${process.pid}.${Date.now()}.tmp`;
+  await fs.writeFile(tmp, json, { mode: 0o600 });
   try {
-    await fs.chmod(configPath, 0o600);
-  } catch {
-    // ignore
+    await fs.chmod(tmp, 0o600);
+    await fs.rename(tmp, configPath);
+  } catch (err) {
+    await fs.unlink(tmp).catch(() => {});
+    throw err;
   }
 }
 
