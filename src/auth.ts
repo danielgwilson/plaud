@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { setTimeout as sleep } from "node:timers/promises";
 import { readConfig, writeConfig } from "./config.js";
 import { getMe, refreshWorkspaceToken, resolveSavedToken } from "./plaud-api.js";
 import {
@@ -198,21 +199,24 @@ export async function captureSessionFromBrowser({
   channel = "chrome",
   headless = false,
   onStatus,
+  launcher,
 }: {
   url?: string;
   timeoutMs?: number;
   channel?: string;
   headless?: boolean;
   onStatus?: (s: StatusUpdate) => void;
+  /** Stands in for playwright-core's `chromium` (tests). */
+  launcher?: { launch(options: { headless: boolean; channel: string }): Promise<any> };
 }): Promise<BrowserCapture> {
-  let playwright: any;
-  try {
-    playwright = await import("playwright-core");
-  } catch {
-    throw new Error("Missing dependency: playwright-core");
+  let chromium = launcher;
+  if (!chromium) {
+    try {
+      ({ chromium } = await import("playwright-core"));
+    } catch {
+      throw new Error("Missing dependency: playwright-core");
+    }
   }
-
-  const { chromium } = playwright;
   const startedAt = Date.now();
   const status = (msg: string) => {
     if (typeof onStatus === "function") onStatus({ msg, elapsedMs: Date.now() - startedAt });
@@ -222,7 +226,7 @@ export async function captureSessionFromBrowser({
 
   let browser: any;
   try {
-    browser = await chromium.launch({ headless, channel });
+    browser = await chromium!.launch({ headless, channel });
   } catch {
     throw new Error(
       `Failed to launch browser channel "${channel}". Install Chrome/Edge, or use \`plaud auth login --with-token\`.`,
@@ -232,6 +236,18 @@ export async function captureSessionFromBrowser({
   try {
     const context = await browser.newContext();
     const page = await context.newPage();
+
+    // The person can close the sign-in window, or quit the browser, at any time. Waits below sleep on
+    // a plain timer (not the page, which dies with the window) and check this, so closing the window
+    // ends login with a plain message. Sign-in can move to another tab (a provider's popup), so only
+    // the last tab closing counts.
+    const openPages = (): any[] =>
+      browser.isConnected() ? context.pages().filter((p: any) => !p.isClosed()) : [];
+    const windowClosed = () => openPages().length === 0;
+    const windowClosedError = () =>
+      new Error(
+        "The sign-in window was closed before sign-in finished. Run `plaud auth login` again, or use `plaud auth login --with-token`.",
+      );
 
     let workspaceToken = "";
     let otherToken = "";
@@ -256,17 +272,32 @@ export async function captureSessionFromBrowser({
     context.on("request", maybeCapture);
 
     status("Opening Plaud (sign in in the browser window)");
-    await page.goto(url, { waitUntil: "domcontentloaded" });
+    try {
+      await page.goto(url, { waitUntil: "domcontentloaded" });
+    } catch (err: any) {
+      if (windowClosed()) throw windowClosedError();
+      // The first tab closed but another is open: keep waiting there.
+      if (!page.isClosed()) {
+        const reason = String(err?.message || err).split("\n")[0].replace(/^page\.goto:\s*/, "");
+        throw new Error(`Couldn't open ${url} in the browser (${reason}).`);
+      }
+    }
 
-    const appPage = () => context.pages().find((p: any) => /^https:\/\/[^/]*plaud\.ai\//.test(p.url())) ?? page;
-    const readStorage = async (): Promise<Array<[string, string | null]>> =>
-      await appPage()
+    const appPage = (): any => {
+      const pages = openPages();
+      return pages.find((p: any) => /^https:\/\/[^/]*plaud\.ai\//.test(p.url())) ?? pages[0];
+    };
+    const readStorage = async (): Promise<Array<[string, string | null]>> => {
+      const target = appPage();
+      if (!target) return [];
+      return await target
         .evaluate(() =>
           Object.keys(localStorage)
             .filter((k) => k.endsWith(":workspaceList") || k.endsWith(":currentWorkspaceId"))
             .map((k) => [k, localStorage.getItem(k)] as [string, string | null]),
         )
         .catch(() => [] as Array<[string, string | null]>);
+    };
 
     // Wait for the app to open a workspace: its saved session, or at least a workspace token on a
     // request. An older-style token alone can appear first (the app trades it for a workspace, and
@@ -284,7 +315,12 @@ export async function captureSessionFromBrowser({
         const session = sessionFromWebStorage(await readStorage());
         if (session) return { credential: session, via: "web-storage" };
       }
-      await page.waitForTimeout(250);
+      if (windowClosed()) {
+        // Signed in with an older-style token before closing: that one still works, so use it.
+        if (otherToken) break;
+        throw windowClosedError();
+      }
+      await sleep(250);
     }
     if (!workspaceToken) {
       if (otherToken) return { credential: { authToken: otherToken }, via: "legacy-token" };
@@ -295,10 +331,10 @@ export async function captureSessionFromBrowser({
 
     status("Reading the session");
     const storageDeadline = Date.now() + 10_000;
-    while (Date.now() < storageDeadline) {
+    while (Date.now() < storageDeadline && !windowClosed()) {
       const session = sessionFromWebStorage(await readStorage());
       if (session) return { credential: session, via: "web-storage" };
-      await page.waitForTimeout(500);
+      await sleep(500);
     }
 
     // No saved entry: mint a workspace session from the signed-in browser, as the app itself does.
@@ -306,8 +342,9 @@ export async function captureSessionFromBrowser({
     // Minting replaces the previous workspace session for this sign-in, which is only this
     // browser's own, closed right after.
     const workspaceId = workspaceIdOf(workspaceToken);
-    if (workspaceId) {
-      const minted = await appPage()
+    const mintPage = appPage();
+    if (workspaceId && mintPage) {
+      const minted = await mintPage
         .evaluate(
           async ({ origin, wid }: { origin: string; wid: string }) => {
             const r = await fetch(`${origin}/user-app/auth/workspace/token/${encodeURIComponent(wid)}`, {
@@ -331,6 +368,7 @@ export async function captureSessionFromBrowser({
     return { credential: { authToken: workspaceToken }, via: "header-only" };
   } finally {
     status("Closing browser");
-    await browser.close();
+    // Already gone if the person quit it; nothing left to close.
+    await browser.close().catch(() => {});
   }
 }

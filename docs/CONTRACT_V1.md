@@ -80,7 +80,7 @@ These are best-effort and may expand in the future:
 - `CONFLICT` (exit `2`)
 - `EXISTING_TOKEN_LONGER` (exit `2`): login kept the saved token because it still works and ends later; nothing was saved (`auth login`; `auth logout` first to replace it)
 - `NO_REFRESH_TOKEN` (exit `2`): the saved token is a fixed one and can't renew (`auth token --refresh-token`, `auth refresh`)
-- `LOGIN_FAILED` (exit `1`): the browser sign-in failed or timed out (`auth login`)
+- `LOGIN_FAILED` (exit `1`): the browser sign-in failed, timed out, or its window was closed first (`auth login`)
 - `AUTH_EXPIRED` (exit `2`): the token's `exp` has passed (`auth token`, deprecated `auth push`)
 - `REMOTE_NEWER` (exit `2`): the remote's token lasts longer than this one; nothing was pushed (deprecated `auth push`, override with `--force`)
 - `REMOTE_FAILED` (exit `1`): ssh or the remote `plaud` failed (deprecated `auth push`; `retryable: true` when ssh couldn't connect)
@@ -176,7 +176,7 @@ Refusals, all before anything is written:
 - A captured token (browser or HAR) that Plaud rejects (`AUTH_INVALID`, exit `1`). If Plaud can't be reached to check it, it is saved and `validation.ok` is `false`.
 - The config couldn't be written (`UNKNOWN`, exit `1`).
 - Not a JWT (`VALIDATION`, exit `2`), rejected by Plaud (`AUTH_INVALID`, exit `1`), Plaud unreachable while checking (that error code, `retryable: true`, exit `1`).
-- Browser sign-in failed or timed out (`LOGIN_FAILED`, exit `1`).
+- Browser sign-in failed or timed out, or the sign-in window was closed (or the browser quit) before sign-in finished (`LOGIN_FAILED`, exit `1`). Closing only the first tab doesn't count: login keeps waiting while any tab of that window is open, since sign-in can move to a provider's tab. If a token was seen before the window closed, it is used.
 
 Notes:
 - Plaud's private web API may reject non-browser request fingerprints at the edge. The CLI intentionally sends browser-like request headers, including a web user-agent, so valid tokens continue to behave like Plaud web-app requests.
