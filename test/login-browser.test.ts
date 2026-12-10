@@ -30,8 +30,9 @@ type FakePage = {
   waitForTimeout(ms: number): Promise<void>;
 };
 
-function fakeChromium({ gotoError }: { gotoError?: string } = {}) {
+function fakeChromium({ gotoError, closeAfterGotoError }: { gotoError?: string; closeAfterGotoError?: number } = {}) {
   let connected = true;
+  let onRead: (() => void) | null = null;
   let closeCalls = 0;
   const pages: FakePage[] = [];
   const requestHandlers: Array<(r: unknown) => void> = [];
@@ -53,14 +54,21 @@ function fakeChromium({ gotoError }: { gotoError?: string } = {}) {
       goto: async (url) => {
         const err = dead("goto");
         if (err) throw err;
-        if (gotoError) throw new Error(gotoError);
+        if (gotoError) {
+          if (closeAfterGotoError !== undefined) setTimeout(() => page.close(), closeAfterGotoError);
+          throw new Error(gotoError);
+        }
         current = url;
       },
       // Reading storage takes no argument; minting does (and finds nothing here).
       evaluate: async (_fn, arg) => {
         const err = dead("evaluate");
         if (err) throw err;
-        return arg === undefined ? page.storage : null;
+        if (arg !== undefined) return null;
+        const hook = onRead;
+        onRead = null;
+        hook?.();
+        return page.storage;
       },
       // Like Playwright: waits, and fails if the page is gone before or after.
       waitForTimeout: async (ms) => {
@@ -104,6 +112,10 @@ function fakeChromium({ gotoError }: { gotoError?: string } = {}) {
       for (const fn of requestHandlers) fn(request);
     },
     closeCalls: () => closeCalls,
+    // Runs inside the next storage read, as if it happened while that read was in flight.
+    duringNextRead: (fn: () => void) => {
+      onRead = fn;
+    },
   };
 }
 
@@ -169,8 +181,29 @@ test("a 24-hour token seen before the window closed is used without waiting for 
   const started = Date.now();
   const capture = await signIn(fake.launcher);
   assert.equal(capture.via, "header-only");
+  assert.equal(capture.windowClosedEarly, true);
   assert.equal(capture.credential.authToken, token);
   assert.ok(Date.now() - started < 5_000, "skipped the 10-second storage wait");
+});
+
+test("a 24-hour token that lands while storage is being read, as the window closes, is still used", async () => {
+  const fake = fakeChromium();
+  const token = wt();
+  later(1_100, () =>
+    fake.duringNextRead(() => {
+      fake.sendRequest(token);
+      fake.firstPage().close();
+    }),
+  );
+  const capture = await signIn(fake.launcher);
+  assert.equal(capture.via, "header-only");
+  assert.equal(capture.windowClosedEarly, true);
+  assert.equal(capture.credential.authToken, token);
+});
+
+test("closing the window during the first page load gives the plain message, not the load error", async () => {
+  const fake = fakeChromium({ gotoError: "page.goto: net::ERR_ABORTED; maybe frame was detached?", closeAfterGotoError: 100 });
+  await assert.rejects(signIn(fake.launcher), /sign-in window was closed before sign-in finished/);
 });
 
 test("a page that won't load gives a plain error", async () => {

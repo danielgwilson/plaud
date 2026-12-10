@@ -162,7 +162,7 @@ Success:
 }
 ```
 
-`via` is `web-storage`, `minted`, `header-only` (24-hour token, no renewal), `legacy-token` (an older fixed token), `har`, `token` or `refresh-token`.
+`via` is `web-storage`, `minted`, `header-only` (24-hour token, no renewal), `legacy-token` (an older fixed token), `har`, `token` or `refresh-token`. With `header-only`, `windowClosedEarly: true` means the sign-in window was closed before the session could be read (run `auth login --force` again and leave the window open for a session that renews).
 
 Already signed in with a working token and no `--force`: `{ "ok": true, "data": { "alreadyLoggedIn": true, "message": "…", "tokenRedacted": "…", "expiry": { … } } }`.
 

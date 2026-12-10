@@ -186,6 +186,8 @@ export type BrowserCapture = {
   // How the session was found: the web app's saved workspace entry, a fresh one minted from the
   // signed-in browser, or only the 24-hour token (no renewal) / an older long-lived token.
   via: "web-storage" | "minted" | "header-only" | "legacy-token";
+  // The window closed before the session could be read, which is why it's header-only.
+  windowClosedEarly?: boolean;
 };
 
 const API_ORIGIN = "https://api.plaud.ai";
@@ -275,6 +277,9 @@ export async function captureSessionFromBrowser({
     try {
       await page.goto(url, { waitUntil: "domcontentloaded" });
     } catch (err: any) {
+      // Closing during the first load can fail the load (net::ERR_ABORTED) a moment before the tab
+      // reports closed, so give it that moment before deciding which happened.
+      if (!windowClosed() && !page.isClosed()) await sleep(300);
       if (windowClosed()) throw windowClosedError();
       // The first tab closed but another is open: keep waiting there.
       if (!page.isClosed()) {
@@ -316,8 +321,9 @@ export async function captureSessionFromBrowser({
         if (session) return { credential: session, via: "web-storage" };
       }
       if (windowClosed()) {
-        // Signed in with an older-style token before closing: that one still works, so use it.
-        if (otherToken) break;
+        // A token seen before the close (it can land while storage is being read) still works, so
+        // use it; the code after the loop handles both kinds.
+        if (workspaceToken || otherToken) break;
         throw windowClosedError();
       }
       await sleep(250);
@@ -365,7 +371,7 @@ export async function captureSessionFromBrowser({
       }
     }
 
-    return { credential: { authToken: workspaceToken }, via: "header-only" };
+    return { credential: { authToken: workspaceToken }, via: "header-only", ...(windowClosed() ? { windowClosedEarly: true } : {}) };
   } finally {
     status("Closing browser");
     // Already gone if the person quit it; nothing left to close.

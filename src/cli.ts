@@ -245,9 +245,12 @@ async function runAuthStatus(opts: { json?: boolean; offline?: boolean }): Promi
   if (!validation.ok) process.exitCode = 1;
 }
 
-function describeSaved(cred: SavedCredential, via: string): string {
+function describeSaved(cred: SavedCredential, via: string, windowClosedEarly = false): string {
   const expiry = credentialExpiry(cred);
   if (cred.refreshToken) return `Saved a renewable session: it ${describeCredential(cred, expiry)}.`;
+  if (via === "header-only" && windowClosedEarly) {
+    return `Saved a 24-hour token (it ${describeExpiry(expiry)}): the sign-in window closed before the session could be read, so it won't renew. For a session that renews, run \`plaud auth login --force\` and leave the window open until it closes by itself.`;
+  }
   if (via === "header-only") {
     return `Saved a 24-hour token (it ${describeExpiry(expiry)}): Plaud didn't hand over a refresh token this time, so it won't renew.`;
   }
@@ -284,6 +287,7 @@ authCmd
 
       let cred: SavedCredential;
       let via: string;
+      let windowClosedEarly = false;
       if (opts.withToken) {
         if (process.stdin.isTTY && !opts.json) {
           // eslint-disable-next-line no-console
@@ -354,6 +358,7 @@ authCmd
           status?.done("Signed in");
           cred = capture.credential;
           via = capture.via;
+          windowClosedEarly = !!capture.windowClosedEarly;
         } catch (err: any) {
           status?.done();
           return failAuth(opts.json, "LOGIN_FAILED", err?.message || String(err), 1);
@@ -394,11 +399,11 @@ authCmd
       }
       const expiry = credentialExpiry(saved);
       if (opts.json) {
-        printJson(ok({ saved: true, via, renewable: !!saved.refreshToken, tokenRedacted: redactToken(saved.authToken), expiry, validation }));
+        printJson(ok({ saved: true, via, ...(windowClosedEarly ? { windowClosedEarly } : {}), renewable: !!saved.refreshToken, tokenRedacted: redactToken(saved.authToken), expiry, validation }));
         return;
       }
       // eslint-disable-next-line no-console
-      console.error(`${describeSaved(saved, via)}${validation && !validation.ok ? ` Plaud couldn't be reached to check it (${validation.reason}).` : ""}`);
+      console.error(`${describeSaved(saved, via, windowClosedEarly)}${validation && !validation.ok ? ` Plaud couldn't be reached to check it (${validation.reason}).` : ""}`);
       if (saved.refreshToken) {
         // eslint-disable-next-line no-console
         console.error(`Another machine can use it too: \`${COPY_HINT}\`.`);
