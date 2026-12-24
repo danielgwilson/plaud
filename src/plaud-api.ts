@@ -316,11 +316,15 @@ async function readContent(object: any) {
   return response.text();
 }
 
+// Keep the object revisions from the read that produced the edit. They must never
+// be replaced with fresh revisions after the user has edited a stale copy.
+const revisions = new WeakMap<object, { fileId: string; transcript: any; summary: any }>();
+
 async function readV4(token: string, id: string) {
   const detail = await v4Detail(token, id);
   if (!detail) return null;
   const { meta, node, objects } = detail;
-  const latest = (type: string) => objects.filter((o: any) => o.object_type === type)
+  const latest = (type: string) => objects.filter((o: any) => o.object_type === type && o.content_url && !(o.task_status < 0))
     .sort((a: any, b: any) => b.version_ms - a.version_ms)[0];
   const transcript = latest("TRANSCRIPT");
   const summary = latest("SUMMARY");
@@ -328,11 +332,15 @@ async function readV4(token: string, id: string) {
   const segments = JSON.parse(text);
   if (!Array.isArray(segments)) throw new Error("Unexpected v4 transcript format");
   const start = meta.start_time ?? node.created_at_show;
-  return {
+  const recording = {
     id, filename: node.name, start_time: start, end_time: start + meta.duration, duration: meta.duration,
-    edit_time: node.updated_at_show, version: meta.version_ms, is_trans: !!transcript, is_summary: !!summary,
+    edit_time: node.updated_at_show, version: node.updated_at_show ?? meta.version_ms, is_trans: !!transcript, is_summary: !!summary,
+    is_name_edit: node.is_name_edit === 0 || node.is_name_edit === false ? false : true,
+    transcription_failed: !transcript && objects.some((o: any) => o.object_type === "TRANSCRIPT" && o.task_status < 0),
     trans_result: segments, ai_content: markdown,
   };
+  revisions.set(recording, { fileId: meta.file_id, transcript, summary });
+  return recording;
 }
 
 // Retain the next cursor for consecutive pages in the same command. A standalone --skip
@@ -355,8 +363,11 @@ async function v4Page(token: string, includeTrash: boolean, sortBy: string, isDe
     if (!Array.isArray(res.data?.items)) throw new Error("Invalid v4 recordings page");
     for (const item of res.data.items) {
       if (offset++ < skip) continue;
-      rows.push({ id: item.file_id, filename: item.name, start_time: item.created_at_show_ms,
-        edit_time: item.updated_at_show_ms, duration: item.duration_ms, version: item.version_ms });
+      // Migrated files keep their original identity in existing exports and write ledgers.
+      const id = String(item.file_id).replace(/^of_(?=[a-f0-9]{32}$)/i, "");
+      rows.push({ id, filename: item.name, start_time: item.created_at_show_ms,
+        edit_time: item.updated_at_show_ms, duration: item.duration_ms, version: item.updated_at_show_ms ?? item.version_ms,
+        is_trans: item.file_transcription_status === 1 });
     }
     if (!res.data.next_cursor || !res.data.items.length) break;
     if (cursor === res.data.next_cursor) throw new Error("Repeated v4 recordings cursor");
@@ -577,12 +588,42 @@ export async function patchFile({
   token,
   fileId,
   body,
+  source,
 }: {
   token: string;
   fileId: string;
   body: Record<string, unknown>;
+  source?: object;
 }): Promise<any> {
   if (!fileId) throw new Error("Missing file id");
+  const revision = source && revisions.get(source);
+  if (revision) {
+    if (revision.fileId !== fileId && revision.fileId !== "of_" + fileId) throw new Error("Recording changed");
+    const updates = [];
+    if (Array.isArray(body.trans_result)) updates.push({ object: revision.transcript, content: JSON.stringify(body.trans_result), speaker: true });
+    if (typeof body.ai_content === "string") updates.push({ object: revision.summary, content: body.ai_content, speaker: false });
+    if (!updates.length || updates.some(({ object }) => !object?.object_id || !object.content_id || !Number.isSafeInteger(object.version_ms))) {
+      throw new Error("Missing v4 object revision. Read the recording again.");
+    }
+    let saved = 0;
+    for (const { object, content, speaker } of updates) {
+      try {
+        const res = await plaudRequest({
+          token, method: "PATCH", retries: 0,
+          endpoint: V4 + "/files/update/content/" + encodeURIComponent(revision.fileId) + "?await_remote_version=true",
+          body: { object_id: object.object_id, content_id: object.content_id, origin_version: object.version_ms,
+            content, ...(speaker ? { has_replaced_speaker: true } : {}) },
+        });
+        assertApiOk(res);
+        if (!Number.isSafeInteger(res.data?.version_ms)) throw new Error("Unconfirmed recording update. Read the recording again.");
+        saved++;
+      } catch (err) {
+        if (saved) throw new Error("Transcript saved, summary update failed. Read the recording again.", { cause: err });
+        throw err;
+      }
+    }
+    return { status: 0 };
+  }
   const res = await plaudRequest({
     token,
     endpoint: `/file/${encodeURIComponent(String(fileId))}`,
@@ -593,8 +634,29 @@ export async function patchFile({
   return res;
 }
 
-export async function renameFile({ token, fileId, body }: { token: string; fileId: string; body: Record<string, unknown> }): Promise<any> {
-  return await patchFile({ token, fileId, body });
+export async function renameFile({ token, fileId, body, generatedTitle }: {
+  token: string; fileId: string; body: Record<string, unknown>; generatedTitle?: string;
+}): Promise<any> {
+  if (!/^o?f_[a-f0-9]{32}$/i.test(fileId) && generatedTitle === undefined) {
+    const res = await plaudRequest({ token, endpoint: "/file/" + encodeURIComponent(fileId), method: "PATCH", body });
+    if (res?.status !== MIGRATED) {
+      assertApiOk(res);
+      return res;
+    }
+  }
+  {
+    const node = (await v4Detail(token, fileId))?.node;
+    if (!node?.node_id || !Number.isSafeInteger(node.version_ms)) throw new Error("Missing recording node revision");
+    if (generatedTitle !== undefined && (node.name !== generatedTitle || ![0, false].includes(node.is_name_edit))) {
+      throw new Error("Title changed or was manually edited");
+    }
+    const res = await plaudRequest({
+      token, method: "PATCH", retries: 0, endpoint: V4 + "/nodes/rename/" + encodeURIComponent(node.node_id),
+      body: { name: body.filename, origin_version: node.version_ms },
+    });
+    assertApiOk(res);
+    return { status: 0 };
+  }
 }
 
 export async function listNotes({ token, fileId }: { token: string; fileId: string }): Promise<any[]> {

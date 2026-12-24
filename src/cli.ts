@@ -1402,7 +1402,7 @@ recordingSpeakersCmd
         return;
       }
 
-      const res = await patchFile({ token, fileId: id, body: { trans_result: updated, support_mul_summ: true } });
+      const res = await patchFile({ token, fileId: id, source: details, body: { trans_result: updated, support_mul_summ: true } });
       printJson(ok({ id, action: "files.speakers.rename", dryRun: false, from, to, match, changed, response: res }));
     } catch (err: any) {
       process.exitCode = 1;
@@ -1526,7 +1526,7 @@ recordingSpeakersCmd
       const body: Record<string, unknown> = { support_mul_summ: true };
       if (plan.changed > 0) body.trans_result = plan.transResult;
       if (summaryChanged) body.ai_content = plan.aiContent;
-      const res = await patchFile({ token, fileId: id, body });
+      const res = await patchFile({ token, fileId: id, source: details, body });
       printJson(ok({ ...data, written: true, response: { status: res?.status ?? null } }));
     } catch (err: any) {
       if (err instanceof SpeakerApplyInputError) {
@@ -1667,15 +1667,16 @@ filesCmd
   .description("Change a recording's title")
   .argument("<id>", "Recording id")
   .argument("<title>", "New title")
+  .option("--expect-generated-title <title>", "Only change this exact unedited, auto-generated title (v4)")
   .option("--json", "Print JSON")
-  .action(async (id: string, title: string) => {
+  .action(async (id: string, title: string, opts: { expectGeneratedTitle?: string }) => {
     const token = await requireToken({ json: true });
     if (!token) return;
     await runEdit(async () => {
       const { buildRenameBody } = await import("./edit.js");
       const { renameFile } = await import("./plaud-api.js");
       const body = buildRenameBody(title);
-      const res = await renameFile({ token, fileId: id, body });
+      const res = await renameFile({ token, fileId: id, body, generatedTitle: opts.expectGeneratedTitle });
       return { id, action: "files.rename", title: body.filename, url: webUrl(id), response: { status: res?.status ?? null } };
     });
   });
