@@ -279,7 +279,91 @@ export async function getMe({ token, renewOn401 = true }: { token: string; renew
 
 export async function getRecordingTempUrls({ token, id }: { token: string; id: string }): Promise<any> {
   if (!id) throw new Error("Missing recording id");
-  return await plaudRequest({ token, endpoint: `/file/temp-url/${encodeURIComponent(String(id))}` });
+  const res = await plaudRequest({ token, endpoint: `/file/temp-url/${encodeURIComponent(String(id))}` });
+  if (res?.status !== MIGRATED) return res;
+  const detail = await v4Detail(token, id);
+  const audio = detail?.objects.find((o: any) => o.object_type === "AUDIO");
+  if (!audio) throw new Error("Recording audio unavailable");
+  const url = contentUrl(audio);
+  return { temp_url: url, temp_url_opus: url };
+}
+
+// The server explicitly directs migrated accounts to the v4 reader. Keep v3 for everyone else.
+const MIGRATED = -1800907;
+const V4 = "/file-app/v4";
+
+async function v4Detail(token: string, id: string) {
+  const fileId = /^[a-f0-9]{32}$/i.test(id) ? "of_" + id : id;
+  const res = await plaudRequest({ token, endpoint: V4 + "/files/detail/" + encodeURIComponent(fileId) });
+  if (res?.status === -1800311) return null;
+  assertApiOk(res);
+  if (res.data?.meta?.file_id !== fileId || !Array.isArray(res.data.objects)) throw new Error("Invalid v4 recording detail");
+  return res.data;
+}
+
+function contentUrl(object: any): string {
+  const url = new URL(object.content_url);
+  if (url.protocol !== "https:" || !url.hostname.endsWith(".amazonaws.com") || !url.hostname.includes(".s3")) {
+    throw new Error("Unexpected recording storage host");
+  }
+  return url.href;
+}
+
+async function readContent(object: any) {
+  // Signed storage URLs need no workspace authorization. Never include them in recording JSON.
+  const response = await fetch(contentUrl(object), { redirect: "error", signal: AbortSignal.timeout(30_000) });
+  if (!response.ok) throw new Error("Recording content HTTP " + response.status);
+  return response.text();
+}
+
+async function readV4(token: string, id: string) {
+  const detail = await v4Detail(token, id);
+  if (!detail) return null;
+  const { meta, node, objects } = detail;
+  const latest = (type: string) => objects.filter((o: any) => o.object_type === type)
+    .sort((a: any, b: any) => b.version_ms - a.version_ms)[0];
+  const transcript = latest("TRANSCRIPT");
+  const summary = latest("SUMMARY");
+  const [text, markdown] = await Promise.all([transcript ? readContent(transcript) : "[]", summary ? readContent(summary) : ""]);
+  const segments = JSON.parse(text);
+  if (!Array.isArray(segments)) throw new Error("Unexpected v4 transcript format");
+  const start = meta.start_time ?? node.created_at_show;
+  return {
+    id, filename: node.name, start_time: start, end_time: start + meta.duration, duration: meta.duration,
+    edit_time: node.updated_at_show, version: meta.version_ms, is_trans: !!transcript, is_summary: !!summary,
+    trans_result: segments, ai_content: markdown,
+  };
+}
+
+// Retain the next cursor for consecutive pages in the same command. A standalone --skip
+// must walk from the beginning because the server only accepts opaque cursors.
+let continuation: { workspace: string; sort: string; offset: number; cursor: string } | undefined;
+async function v4Page(token: string, includeTrash: boolean, sortBy: string, isDesc: boolean, skip: number, limit: number) {
+  if (includeTrash) throw new Error("The v4 recordings list does not include trash");
+  const sort = new URLSearchParams({ sort_by: sortBy === "edit_time" ? "updated" : "created", sort_order: isDesc ? "desc" : "asc" }).toString();
+  const workspace = workspaceIdOf(token);
+  const previous = workspace && continuation?.workspace === workspace && continuation.sort === sort && continuation.offset === skip ? continuation : undefined;
+  let cursor = previous?.cursor;
+  let offset = previous?.offset ?? 0;
+  const rows: any[] = [];
+  while (rows.length < limit) {
+    const query = new URLSearchParams(sort);
+    query.set("page_size", String(Math.min(100, skip + limit - offset)));
+    if (cursor) query.set("cursor", cursor);
+    const res = await plaudRequest({ token, endpoint: V4 + "/recordings/all?" + query });
+    assertApiOk(res);
+    if (!Array.isArray(res.data?.items)) throw new Error("Invalid v4 recordings page");
+    for (const item of res.data.items) {
+      if (offset++ < skip) continue;
+      rows.push({ id: item.file_id, filename: item.name, start_time: item.created_at_show_ms,
+        edit_time: item.updated_at_show_ms, duration: item.duration_ms, version: item.version_ms });
+    }
+    if (!res.data.next_cursor || !res.data.items.length) break;
+    if (cursor === res.data.next_cursor) throw new Error("Repeated v4 recordings cursor");
+    cursor = res.data.next_cursor;
+    if (workspace && cursor) continuation = { workspace, sort, offset, cursor };
+  }
+  return rows;
 }
 
 function parseFileListResponse(listResponse: any): any[] {
@@ -338,7 +422,7 @@ export async function listRecordings({
         String(sortBy || "start_time"),
       )}&is_desc=${isDesc ? "true" : "false"}`,
     });
-    const batch = parseFileListResponse(res);
+    const batch = res?.status === MIGRATED ? await v4Page(token, includeTrash, sortBy, isDesc, skip, limit) : parseFileListResponse(res);
     if (batch.length === 0) break;
     recordings.push(...batch);
     skip += batch.length;
@@ -370,6 +454,7 @@ export async function listRecordingsPage({
       String(sortBy || "start_time"),
     )}&is_desc=${isDesc ? "true" : "false"}`,
   });
+  if (res?.status === MIGRATED) return v4Page(token, includeTrash, sortBy, isDesc, skip, limit);
   return parseFileListResponse(res);
 }
 
@@ -382,6 +467,14 @@ export async function getRecordingDetailsBatch({ token, ids }: { token: string; 
     body: ids,
   });
 
+  if (res?.status === MIGRATED) {
+    const results = [];
+    for (const id of ids) {
+      const row = await readV4(token, id);
+      if (row) results.push(row);
+    }
+    return results;
+  }
   if (res?.status === 0 && Array.isArray(res?.data_file_list)) return res.data_file_list;
   return [];
 }
