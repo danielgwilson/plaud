@@ -118,6 +118,7 @@ async function cli(home: string, args: string[], { env = {}, input }: { env?: Re
       "    return res(200, { status: 0, data: { workspace_token: issued, expires_in: 86400, refresh_token: process.env.FAKE_NEW_WRT || token, workspace_id: u.pathname.split('/').pop() } });",
       "  }",
       "  const typ = part(token, 0)?.typ;",
+      "  if (process.env.FAKE_AUTH_STATUS && part(token, 1)?.tag !== 'fresh') return res(200, { status: Number(process.env.FAKE_AUTH_STATUS), msg: 'workspace token expired' });",
       "  if (!live(token) || (process.env.FAKE_REJECT_TYP && typ === process.env.FAKE_REJECT_TYP) || (process.env.FAKE_REJECT_TAG && part(token, 1)?.tag === process.env.FAKE_REJECT_TAG)) return res(401, { detail: 'unauthorized' });",
       "  return res(200, u.pathname === '/user/me' ? { status: 0, data_user: { email: 'user@example.com' } } : { status: 0, data_file_list: [] });",
       "};",
@@ -230,6 +231,37 @@ test("a token that runs out mid-command is renewed once and the calls retried", 
     const env = await cli(home, ["files", "list", "--json", "--limit", "1"], { env: { PLAUD_AUTH_TOKEN: old, FAKE_SKEW_S: String(2 * HOUR_S), FAKE_NEW_WT: wt(DAY_S, "x") } });
     assert.equal(env.exitCode, 1);
     assert.equal(env.calls.filter((c) => c.path.includes("/refresh/")).length, 0);
+  });
+});
+
+test("v4 access expiry in a successful HTTP response refreshes and retries once", async () => {
+  await withTemp(async (home) => {
+    const old = wt(HOUR_S, "old");
+    await writeCfg(home, { authToken: old, refreshToken: wrt(20), workspaceId: WID });
+    const r = await cli(home, ["files", "list", "--json", "--limit", "1"], {
+      env: { FAKE_AUTH_STATUS: "-419", FAKE_NEW_WT: wt(DAY_S, "fresh") },
+    });
+    assert.equal(r.exitCode, 0, r.stderr);
+    assert.deepEqual(r.calls.map(c => c.path.includes("/refresh/") ? "refresh" : c.authTag), ["old", "refresh", "fresh"]);
+  });
+});
+
+test("expired workspace credentials are auth errors, not malformed listings or successful profile checks", async () => {
+  await withTemp(async (home) => {
+    await writeCfg(home, { authToken: wt(HOUR_S, "old"), refreshToken: wrt(20), workspaceId: WID });
+    for (const code of ["-419", "-420"]) {
+      const env = { FAKE_AUTH_STATUS: code, FAKE_REFRESH_STATUS: "-420" };
+      const list = await cli(home, ["files", "list", "--json", "--raw", "--all"], { env });
+      assert.equal(list.exitCode, 1);
+      const { error } = JSON.parse(list.stdout);
+      assert.equal(error.code, "AUTH_INVALID");
+      assert.equal(error.http, undefined);
+      assert.match(error.message, /auth login --force/);
+      assert.equal(list.calls.filter(c => c.path.includes("/refresh/")).length, code === "-419" ? 1 : 0);
+      const status = await cli(home, ["auth", "status", "--json"], { env });
+      assert.equal(status.exitCode, 1);
+      assert.equal(JSON.parse(status.stdout).data.validation.ok, false);
+    }
   });
 });
 

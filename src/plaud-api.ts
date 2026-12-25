@@ -156,7 +156,7 @@ export async function refreshWorkspaceToken({
     retries: 2,
     renewOn401: false,
     // Spelled the way the web app sends it.
-    headers: { authorization: `Bearer ${cleanToken(refreshToken)}` },
+    headers: { authorization: `Bearer ${cleanToken(refreshToken)}`, "X-Scope-Type": "workspace", "X-Scope-Id": wid },
   });
   const data = res?.data;
   const authToken = data?.workspace_token ?? data?.access_token;
@@ -240,10 +240,18 @@ export async function plaudRequest({
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: controller.signal,
       });
-      return await readJsonOrThrow(response);
+      const result = await readJsonOrThrow(response);
+      // v4 also reports expired credentials inside a successful HTTP response.
+      // Keep the refresh endpoint's own status for refreshWorkspaceToken.
+      if ((result?.status === -419 || result?.status === -420) && !endpoint.startsWith("/user-app/auth/workspace/refresh/")) {
+        const error: PlaudApiError = new Error("Workspace session expired. Run `plaud auth login --force`.");
+        error.data = { status: result.status };
+        throw error;
+      }
+      return result;
     } catch (error: any) {
       const status = error?.status as number | undefined;
-      if (status === 401 && renewOn401 && !renewTried) {
+      if ((status === 401 || error?.data?.status === -419) && renewOn401 && !renewTried) {
         renewTried = true;
         const fresh = await tokenAfterRejection(cleanToken(token));
         if (fresh) {

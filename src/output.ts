@@ -12,7 +12,7 @@ export type CliError = {
 
 export function toErrorCode(err: any): string {
   const status = err?.status as number | undefined;
-  if (status === 401 || status === 403) return "AUTH_INVALID";
+  if (status === 401 || status === 403 || err?.data?.status === -419 || err?.data?.status === -420) return "AUTH_INVALID";
   if (status === 404) return "NOT_FOUND";
   if (status === 429) return "RATE_LIMITED";
   if (typeof status === "number" && status >= 500) return "UPSTREAM_5XX";

@@ -141,7 +141,7 @@ export async function shouldKeepSavedCredential(next: SavedCredential): Promise<
     return { keep: true, currentExpiry, newExpiry, checked: true };
   } catch (err: any) {
     const status = err?.status;
-    if (status === 401 || status === 403) return { keep: false };
+    if (status === 401 || status === 403 || err?.data?.status === -419 || err?.data?.status === -420) return { keep: false };
     // Couldn't tell (network, 5xx): keep the longer one rather than risk losing it.
     return { keep: true, currentExpiry, newExpiry, checked: false };
   }

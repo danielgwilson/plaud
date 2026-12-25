@@ -502,7 +502,7 @@ authCmd
     } catch (err: any) {
       const e = makeError(err);
       if (e.code === "AUTH_INVALID") {
-        return failAuth(opts.json, "AUTH_INVALID", `Plaud refused to renew the session (${e.message}); it has probably ended. Run \`plaud auth login\`.`, 1);
+        return failAuth(opts.json, "AUTH_INVALID", `${e.message}. Run \`plaud auth login --force\`.`, 1);
       }
       return failAuth(opts.json, e.code, `Couldn't renew the session (${e.message}). Try again.`, 1, undefined, true);
     }
