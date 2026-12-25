@@ -24,10 +24,9 @@ export async function resolveAuthToken(): Promise<string> {
   return await resolveSavedToken();
 }
 
-// Plaud hands back the same 24-hour token until it has run out (seen 2026-12-09), so renewing
-// early gains nothing. Renew when it is about to end, and on a 401 (a long command that started
-// with a token that has since run out).
-const RENEW_MARGIN_MS = 60_000;
+// Allow a three-minute idle polling interval plus network time. v4 can issue
+// a new token before expiry. A renewal returning the current token is a no-op.
+const RENEW_MARGIN_MS = 5 * 60_000;
 // Rejection messages that mean the session itself is over, not a passing error.
 const SESSION_OVER_STATUSES = new Set([-420]);
 let renewWarningShown = false;

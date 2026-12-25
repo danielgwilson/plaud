@@ -187,11 +187,18 @@ test("a saved session renews its 24-hour token once it runs out, and only then",
     assert.equal(again.calls.filter((c) => c.path.includes("/refresh/")).length, 0);
     assert.match(again.stdout, /^Signed in as user@example\.com \(config\)\. Session renews daily until \d{4}-\d{2}-\d{2} \(19 days left\)\.$/);
 
-    // Five minutes left is still not worth a call: the service would hand back the same token.
-    await writeCfg(home, { authToken: wt(5 * 60, "soon"), refreshToken: refresh, workspaceId: WID });
+    // Outside the renewal window, keep the current token.
+    await writeCfg(home, { authToken: wt(6 * 60, "soon"), refreshToken: refresh, workspaceId: WID });
     const soon = await cli(home, ["files", "list", "--json", "--limit", "1"]);
     assert.equal(soon.exitCode, 0, soon.stderr);
     assert.equal(soon.calls.filter((c) => c.path.includes("/refresh/")).length, 0);
+    // A three-minute poller can miss the last minute entirely.
+    await writeCfg(home, { authToken: wt(3 * 60, "last-poll"), refreshToken: refresh, workspaceId: WID });
+    const early = await cli(home, ["files", "list", "--json", "--limit", "1"], { env: { FAKE_SERVER_WT: fresh } });
+    assert.equal(early.exitCode, 0, early.stderr);
+    assert.equal(early.calls.filter(c => c.path.includes("/refresh/")).length, 1);
+    assert.equal(early.calls.at(-1)?.authTag, "fresh");
+    assert.equal((await readCfg(home)).authToken, fresh);
   });
 });
 
