@@ -1,6 +1,8 @@
 import fs from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
-import { readConfig, writeConfig } from "./config.js";
+import { readConfig, writeConfig, type SessionCookies } from "./config.js";
+import { withSessionLock } from "./session-lock.js";
+import { sessionCookiesForApi } from "./workspace-session.js";
 import { getMe, refreshWorkspaceToken, resolveSavedToken } from "./plaud-api.js";
 import {
   credentialExpiry,
@@ -97,18 +99,20 @@ export async function validateToken(
 export async function saveToken(token: string): Promise<string> {
   const clean = cleanToken(token);
   if (!isProbablyJwt(clean)) throw new Error("Invalid token format");
-  await writeConfig({ authToken: clean });
+  await withSessionLock(() => writeConfig({ authToken: clean }));
   return clean;
 }
 
-export async function saveCredential(cred: SavedCredential): Promise<SavedCredential> {
+export async function saveCredential(cred: SavedCredential, cookies?: SessionCookies): Promise<SavedCredential> {
   const clean: SavedCredential = { authToken: cleanToken(cred.authToken) };
   if (!isProbablyJwt(clean.authToken)) throw new Error("Invalid token format");
   if (cred.refreshToken) {
     clean.refreshToken = cleanToken(cred.refreshToken);
     clean.workspaceId = cred.workspaceId || workspaceIdOf(clean.refreshToken) || undefined;
   }
-  await writeConfig(clean);
+  await withSessionLock(() => writeConfig({
+    ...clean, ...(clean.refreshToken && cookies?.length ? { sessionCookies: cookies } : {}),
+  }));
   return clean;
 }
 
@@ -183,6 +187,7 @@ export async function importTokenFromHar(harPath: string): Promise<string> {
 
 export type BrowserCapture = {
   credential: SavedCredential;
+  sessionCookies?: SessionCookies;
   // How the session was found: the web app's saved workspace entry, a fresh one minted from the
   // signed-in browser, or only the 24-hour token (no renewal) / an older long-lived token.
   via: "web-storage" | "minted" | "header-only" | "legacy-token";
@@ -237,6 +242,10 @@ export async function captureSessionFromBrowser({
 
   try {
     const context = await browser.newContext();
+    const capture = async (credential: SavedCredential, via: BrowserCapture["via"]): Promise<BrowserCapture> => {
+      const cookies = context.cookies ? sessionCookiesForApi(await context.cookies().catch(() => [])) : [];
+      return { credential, via, ...(cookies.length ? { sessionCookies: cookies } : {}) };
+    };
     const page = await context.newPage();
 
     // The person can close the sign-in window, or quit the browser, at any time. Waits below sleep on
@@ -257,7 +266,7 @@ export async function captureSessionFromBrowser({
     const maybeCapture = (request: any) => {
       try {
         const reqUrl = new URL(request.url());
-        if (!reqUrl.hostname.endsWith("plaud.ai") || !reqUrl.hostname.startsWith("api")) return;
+        if (reqUrl.origin !== API_ORIGIN) return;
         const headers = request.headers?.() || {};
         const auth = headers.authorization || headers.Authorization;
         if (!auth || !String(auth).toLowerCase().startsWith("bearer ")) return;
@@ -290,7 +299,7 @@ export async function captureSessionFromBrowser({
 
     const appPage = (): any => {
       const pages = openPages();
-      return pages.find((p: any) => /^https:\/\/[^/]*plaud\.ai\//.test(p.url())) ?? pages[0];
+      return pages.find((p: any) => /^https:\/\/(?:web|app)\.plaud\.ai\//.test(p.url()));
     };
     const readStorage = async (): Promise<Array<[string, string | null]>> => {
       const target = appPage();
@@ -318,7 +327,7 @@ export async function captureSessionFromBrowser({
       if (Date.now() - lastStorageRead >= 1_000) {
         lastStorageRead = Date.now();
         const session = sessionFromWebStorage(await readStorage());
-        if (session) return { credential: session, via: "web-storage" };
+        if (session) return await capture(session, "web-storage");
       }
       if (windowClosed()) {
         // A token seen before the close (it can land while storage is being read) still works, so
@@ -339,7 +348,7 @@ export async function captureSessionFromBrowser({
     const storageDeadline = Date.now() + 10_000;
     while (Date.now() < storageDeadline && !windowClosed()) {
       const session = sessionFromWebStorage(await readStorage());
-      if (session) return { credential: session, via: "web-storage" };
+      if (session) return await capture(session, "web-storage");
       await sleep(500);
     }
 
@@ -367,7 +376,7 @@ export async function captureSessionFromBrowser({
         )
         .catch(() => null);
       if (minted?.wt && minted?.wrt && isRefreshToken(minted.wrt)) {
-        return { credential: { authToken: cleanToken(minted.wt), refreshToken: cleanToken(minted.wrt), workspaceId }, via: "minted" };
+        return await capture({ authToken: cleanToken(minted.wt), refreshToken: cleanToken(minted.wrt), workspaceId }, "minted");
       }
     }
 

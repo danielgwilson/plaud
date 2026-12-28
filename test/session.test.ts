@@ -216,6 +216,8 @@ test("a renewal that gets the same token back leaves the config file alone", asy
     const explicit = await cli(home, ["auth", "refresh", "--json"], { env: { FAKE_SERVER_WT: current, FAKE_NEW_WT: wt(DAY_S, "unused") } });
     assert.equal(explicit.exitCode, 0, explicit.stdout);
     assert.equal(JSON.parse(explicit.stdout).data.saved, "unchanged");
+    assert.equal(JSON.parse(explicit.stdout).data.renewed, false);
+    assert.equal(JSON.parse(explicit.stdout).data.advanced, false);
   });
 });
 

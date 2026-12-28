@@ -3,7 +3,9 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { Command } from "commander";
-import { clearConfig, readConfig, redactToken } from "./config.js";
+import { clearConfig, readConfig, redactToken, type SessionCookies } from "./config.js";
+import { withSessionLock } from "./session-lock.js";
+import { recoveryExpiry } from "./workspace-session.js";
 import { exportRecordings } from "./export.js";
 import { downloadRecording } from "./download.js";
 import { getMe, renewSavedSession, resolveAuthToken } from "./plaud-api.js";
@@ -233,7 +235,8 @@ async function runAuthStatus(opts: { json?: boolean; offline?: boolean }): Promi
     }
   }
   if (opts.json) {
-    printJson(ok({ hasToken: true, source, tokenRedacted, renewable, expiry, accessExpiresAt, validation }));
+    const browserRecoveryUntil = source === "config" ? recoveryExpiry(await readConfig()) : null;
+    printJson(ok({ hasToken: true, source, tokenRedacted, renewable, expiry, accessExpiresAt, validation, browserRecoveryUntil }));
   } else if (validation.ok) {
     const who = pickUserLabel(validation.me);
     // eslint-disable-next-line no-console
@@ -288,6 +291,7 @@ authCmd
       let cred: SavedCredential;
       let via: string;
       let windowClosedEarly = false;
+      let sessionCookies: SessionCookies | undefined;
       if (opts.withToken) {
         if (process.stdin.isTTY && !opts.json) {
           // eslint-disable-next-line no-console
@@ -330,7 +334,7 @@ authCmd
         }
         via = "har";
       } else {
-        const existing = await resolveAuthToken();
+        const existing = opts.force ? "" : await resolveAuthToken();
         if (existing && !opts.force) {
           const existingValidation = await validateToken(existing, { renewOn401: true });
           if (existingValidation.ok) {
@@ -357,6 +361,7 @@ authCmd
           });
           status?.done("Signed in");
           cred = capture.credential;
+          sessionCookies = capture.sessionCookies;
           via = capture.via;
           windowClosedEarly = !!capture.windowClosedEarly;
         } catch (err: any) {
@@ -393,13 +398,13 @@ authCmd
 
       let saved: SavedCredential;
       try {
-        saved = await saveCredential(cred);
+        saved = await saveCredential(cred, sessionCookies);
       } catch (err: any) {
         return failAuth(opts.json, "UNKNOWN", `Couldn't save the token (${err?.message || err}).`, 1);
       }
       const expiry = credentialExpiry(saved);
       if (opts.json) {
-        printJson(ok({ saved: true, via, ...(windowClosedEarly ? { windowClosedEarly } : {}), renewable: !!saved.refreshToken, tokenRedacted: redactToken(saved.authToken), expiry, validation }));
+        printJson(ok({ saved: true, via, ...(windowClosedEarly ? { windowClosedEarly } : {}), renewable: !!saved.refreshToken, browserRecovery: !!sessionCookies?.length, tokenRedacted: redactToken(saved.authToken), expiry, validation }));
         return;
       }
       // eslint-disable-next-line no-console
@@ -417,7 +422,7 @@ authCmd
   .option("--json", "Print JSON")
   .action(async (opts: { json?: boolean }) => {
     const hadToken = !!(await readConfig())?.authToken;
-    await clearConfig();
+    await withSessionLock(clearConfig);
     const envNote = process.env.PLAUD_AUTH_TOKEN ? " PLAUD_AUTH_TOKEN is still set in this shell." : "";
     if (opts.json) printJson(ok({ cleared: true, hadToken, envTokenSet: !!process.env.PLAUD_AUTH_TOKEN }));
     else {
@@ -469,8 +474,9 @@ authCmd
 authCmd
   .command("refresh")
   .description("Renew the 24-hour token now (normally automatic)")
+  .option("--reexchange", "Use this CLI's saved browser sign-in to request a new workspace session")
   .option("--json", "Print JSON")
-  .action(async (opts: { json?: boolean }) => {
+  .action(async (opts: { json?: boolean; reexchange?: boolean }) => {
     const cfg = await readConfig();
     if (!cfg?.refreshToken) {
       const msg = cfg?.authToken
@@ -479,7 +485,7 @@ authCmd
       return failAuth(opts.json, cfg?.authToken ? "NO_REFRESH_TOKEN" : "AUTH_MISSING", msg, 2);
     }
     try {
-      const next = await renewSavedSession();
+      const next = await renewSavedSession({ expected: cfg.authToken, reexchange: opts.reexchange });
       const cred: SavedCredential = { authToken: next.authToken, refreshToken: next.refreshToken, workspaceId: next.workspaceId };
       const expiry = credentialExpiry(cred);
       const accessExpiresAt = tokenExpiry(next.authToken).expiresAt;
@@ -489,7 +495,9 @@ authCmd
       if (next.saved === "superseded") {
         return failAuth(opts.json, "CONFLICT", "The saved sign-in changed while renewing (a login or logout ran at the same time); nothing was written. Run `plaud auth status`.", 2, { saved: next.saved }, true);
       }
-      if (opts.json) printJson(ok({ renewed: true, saved: next.saved, tokenRedacted: redactToken(next.authToken), accessExpiresAt, expiry }));
+      const previous = tokenExpiry(cfg.authToken ?? "").expiresAt;
+      const advanced = !!previous && !!accessExpiresAt && Date.parse(accessExpiresAt) > Date.parse(previous);
+      if (opts.json) printJson(ok({ renewed: advanced, advanced, exchanged: !!next.exchanged, saved: next.saved, tokenRedacted: redactToken(next.authToken), accessExpiresAt, expiry }));
       else {
         const lasts = `lasts until ${String(accessExpiresAt).slice(0, 16).replace("T", " ")} UTC`;
         // eslint-disable-next-line no-console
@@ -590,7 +598,7 @@ authCmd.addCommand(
     .option("--json", "Print JSON")
     .action(async (opts: { json?: boolean }) => {
       deprecated("clear", "plaud auth logout");
-      await clearConfig();
+      await withSessionLock(clearConfig);
       if (opts.json) printJson(ok({ cleared: true }));
       else {
         // eslint-disable-next-line no-console

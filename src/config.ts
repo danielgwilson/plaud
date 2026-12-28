@@ -1,6 +1,9 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { BrowserContext } from "playwright-core";
+
+export type SessionCookies = Awaited<ReturnType<BrowserContext["cookies"]>>;
 
 export type PlaudConfig = {
   // What API calls send: an older ~300-day user token, or a 24-hour workspace token.
@@ -8,6 +11,8 @@ export type PlaudConfig = {
   // Present for renewable sessions: renews authToken until the session ends (~30 days after sign-in).
   refreshToken?: string;
   workspaceId?: string;
+  // Only the CLI sign-in's first-party session. Never exported by auth token/push.
+  sessionCookies?: SessionCookies;
 };
 
 function getConfigDir(): string {
@@ -15,7 +20,7 @@ function getConfigDir(): string {
   return xdg && xdg.trim() ? xdg : path.join(os.homedir(), ".config");
 }
 
-function getConfigPath(): string {
+export function getConfigPath(): string {
   return path.join(getConfigDir(), "plaud", "config.json");
 }
 

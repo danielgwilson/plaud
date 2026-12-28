@@ -96,7 +96,9 @@ plaud doctor
 | `plaud auth refresh` | Renew the 24-hour token now. Normally automatic. |
 | `plaud auth logout` | Remove the saved token from this machine. |
 
-**How long a sign-in lasts.** Since late 2026 a sign-in gives a 24-hour token plus a refresh token. The CLI renews the 24-hour token by itself whenever a command runs, until the session ends about 30 days after sign-in. Renewing doesn't move that date, so plan to sign in about once a month. Sign-ins from before the change gave a single token that lasts about 300 days and doesn't renew; those keep working until they expire. `plaud auth status` and `plaud doctor` show the end date either way, and `doctor` fails once it has passed and warns before it (7 days ahead for a renewable session, 14 for a fixed token; `--warn-days` changes that).
+**How long a sign-in lasts.** Workspace access lasts about 24 hours. The service can reject renewal before the refresh token expires, especially after a machine has been offline. Browser login saves the recorder API’s secure HTTP-only session cookies alongside the tokens in the private local config. When renewal is rejected, the CLI uses that sign-in to request a fresh session for the same account and workspace. This recovery is local to the machine where you signed in. Token export and SSH copy omit browser cookies. Logout removes the local config.
+
+The online status response includes `browserRecoveryUntil`, the advertised expiry of the browser renewal cookie, usually about 30 days from login. The service can revoke it earlier. If the browser session expires, sign in again. Refresh JSON distinguishes a later access expiry (`advanced`) from a successful request that left the existing expiry unchanged. Use `auth refresh --reexchange` to test the browser recovery path. It requests a new workspace session and may invalidate a copy of the old session on another machine.
 
 **Login won't make things worse.** If the saved token still works and lasts longer than the new one, login keeps it and says so (exit 2, `EXISTING_TOKEN_LONGER`). To replace it anyway, run `plaud auth logout` first.
 
